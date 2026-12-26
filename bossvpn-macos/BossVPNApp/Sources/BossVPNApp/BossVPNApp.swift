@@ -1,4 +1,5 @@
 import AppKit
+import BossVPNCore
 import SwiftUI
 
 extension Notification.Name {
@@ -7,6 +8,9 @@ extension Notification.Name {
 
 @MainActor
 final class BossVPNAppDelegate: NSObject, NSApplicationDelegate {
+    weak var store: AppStore?
+    private var isTerminating = false
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
@@ -14,6 +18,49 @@ final class BossVPNAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if isTerminating {
+            return .terminateLater
+        }
+        if let store,
+           !store.isConnectedToDaemon || (
+               store.snapshot.activeRoute == .local &&
+               store.snapshot.status != .connecting &&
+               store.snapshot.status != .reconnecting &&
+               store.snapshot.status != .vpnReady
+           ) {
+            return .terminateNow
+        }
+
+        isTerminating = true
+        let client = store?.client ?? DaemonClient()
+        var replied = false
+
+        let finish: @MainActor () -> Void = {
+            guard !replied else { return }
+            replied = true
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+
+        Task { @MainActor in
+            if let snap = try? await client.getState(),
+               snap.activeRoute == .vpn ||
+               snap.status == .vpnReady ||
+               snap.status == .connecting ||
+               snap.status == .reconnecting {
+                _ = try? await client.disconnect()
+            }
+            finish()
+        }
+
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(6))
+            finish()
+        }
+
+        return .terminateLater
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -36,6 +83,9 @@ struct BossVPNApp: App {
             MainWindowView(store: store)
                 .frame(minWidth: 900, minHeight: 680)
                 .preferredColorScheme(.dark)
+                .onAppear {
+                    appDelegate.store = store
+                }
         }
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentMinSize)

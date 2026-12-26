@@ -335,7 +335,24 @@ pub fn run() {
                         });
                     }
                     "quit" => {
-                        app.exit(0);
+                        let handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = tokio::time::timeout(std::time::Duration::from_secs(6), async {
+                                if let Ok(snap) = get_state().await {
+                                    if matches!(
+                                        snap.status,
+                                        bossvpn_core::DaemonStatus::VpnReady
+                                            | bossvpn_core::DaemonStatus::Connecting
+                                            | bossvpn_core::DaemonStatus::Reconnecting
+                                    ) || snap.active_route == bossvpn_core::RouteMode::Vpn
+                                    {
+                                        let _ = disconnect_vpn().await;
+                                    }
+                                }
+                            })
+                            .await;
+                            handle.exit(0);
+                        });
                     }
                     _ => {}
                 })
