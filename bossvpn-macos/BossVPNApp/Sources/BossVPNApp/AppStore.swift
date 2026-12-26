@@ -7,6 +7,7 @@ import Observation
 @Observable
 final class AppStore {
     let client = DaemonClient()
+    private let notifier = VPNNotifier.shared
 
     var snapshot: RuntimeSnapshot = .offline
     var config: AppConfig = AppConfig()
@@ -21,6 +22,7 @@ final class AppStore {
     var didAutoCheckOnboarding: Bool = false
 
     @ObservationIgnored nonisolated(unsafe) private var eventTask: Task<Void, Never>?
+    @ObservationIgnored private var isUserDisconnecting = false
 
     init() {
         startObserving()
@@ -40,8 +42,7 @@ final class AppStore {
                 switch event {
                 case .stateChanged(let snap):
                     let wasOffline = !self.isConnectedToDaemon
-                    self.snapshot = snap
-                    self.isConnectedToDaemon = !(snap.daemonVersion == "-")
+                    self.applySnapshot(snap, daemonOnline: !(snap.daemonVersion == "-"))
                     if wasOffline && self.isConnectedToDaemon {
                         await self.refreshAll()
                     }
@@ -60,6 +61,22 @@ final class AppStore {
                 }
             }
         }
+    }
+
+    private func applySnapshot(
+        _ snap: RuntimeSnapshot,
+        daemonOnline: Bool? = nil,
+        userInitiatedDisconnect: Bool = false
+    ) {
+        snapshot = snap
+        if let daemonOnline {
+            isConnectedToDaemon = daemonOnline
+        }
+        notifier.observe(
+            snapshot: snap,
+            daemonOnline: isConnectedToDaemon,
+            userInitiatedDisconnect: userInitiatedDisconnect || isUserDisconnecting
+        )
     }
 
     func refreshAll() async {
@@ -111,10 +128,13 @@ final class AppStore {
             return false
         }
         do {
-            self.snapshot = try await client.connect(
-                profileId: profile.id,
-                username: profile.username,
-                password: password
+            self.applySnapshot(
+                try await client.connect(
+                    profileId: profile.id,
+                    username: profile.username,
+                    password: password
+                ),
+                daemonOnline: true
             )
             showToast("正在建立 VPN 隧道…", isError: false)
             return true
@@ -127,9 +147,17 @@ final class AppStore {
     func disconnect() async {
         guard !isBusy else { return }
         isBusy = true
-        defer { isBusy = false }
+        isUserDisconnecting = true
+        defer {
+            isBusy = false
+            isUserDisconnecting = false
+        }
         do {
-            self.snapshot = try await client.disconnect()
+            self.applySnapshot(
+                try await client.disconnect(),
+                daemonOnline: true,
+                userInitiatedDisconnect: true
+            )
             showToast("已断开 VPN，切回本地线路", isError: false)
         } catch {
             showToast("断开失败：\(error.localizedDescription)", isError: true)
@@ -139,7 +167,7 @@ final class AppStore {
     func saveConfig(_ updated: AppConfig? = nil) async -> Bool {
         let toSave = updated ?? config
         do {
-            self.snapshot = try await client.saveConfig(toSave)
+            self.applySnapshot(try await client.saveConfig(toSave))
             self.config = try await client.getConfig()
             showToast("配置已保存并热生效", isError: false)
             return true
@@ -151,10 +179,12 @@ final class AppStore {
 
     func quickAddVpnRoute(cidr: String, note: String) async {
         do {
-            self.snapshot = try await client.addVpnRoute(
-                profileId: config.activeProfile()?.id,
-                cidr: cidr,
-                note: note
+            self.applySnapshot(
+                try await client.addVpnRoute(
+                    profileId: config.activeProfile()?.id,
+                    cidr: cidr,
+                    note: note
+                )
             )
             await loadConfig()
             showToast("已添加分流网段 \(cidr)", isError: false)
@@ -171,11 +201,13 @@ final class AppStore {
             }
             let content = try String(contentsOf: url, encoding: .utf8)
             let profileId = config.activeProfile()?.id ?? "company-ovpn"
-            self.snapshot = try await client.importOvpn(
-                profileId: profileId,
-                name: profileName,
-                content: content,
-                username: username
+            self.applySnapshot(
+                try await client.importOvpn(
+                    profileId: profileId,
+                    name: profileName,
+                    content: content,
+                    username: username
+                )
             )
             await loadConfig()
             showToast("已导入 .ovpn 配置", isError: false)
@@ -243,8 +275,7 @@ final class AppStore {
             showToast("系统服务已安装，正在连接守护进程…", isError: false)
             for _ in 0..<8 {
                 if let snap = try? await client.getState() {
-                    self.snapshot = snap
-                    self.isConnectedToDaemon = true
+                    self.applySnapshot(snap, daemonOnline: true)
                     await self.refreshAll()
                     return
                 }

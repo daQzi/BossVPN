@@ -6,6 +6,8 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
+use crate::notify::Notifier;
+
 #[cfg(unix)]
 async fn open_stream() -> Result<tokio::net::UnixStream> {
     tokio::net::UnixStream::connect(DEFAULT_SOCKET_PATH)
@@ -71,7 +73,7 @@ pub async fn call<T: DeserializeOwned>(method: RpcMethod) -> Result<T> {
     Ok(serde_json::from_value(val)?)
 }
 
-async fn pump_events<S>(app: &AppHandle, stream: S) -> Result<()>
+async fn pump_events<S>(app: &AppHandle, stream: S, notifier: &mut Notifier) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -93,7 +95,8 @@ where
         if let Ok(event) = serde_json::from_str::<DaemonEvent>(&line) {
             match event {
                 DaemonEvent::StateChanged(snap) => {
-                    let _ = app.emit("daemon:state", snap);
+                    let _ = app.emit("daemon:state", snap.clone());
+                    notifier.on_state(app, &snap);
                 }
                 DaemonEvent::TrafficTick {
                     bytes_in,
@@ -125,16 +128,18 @@ where
 
 pub fn spawn_event_subscriber(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
+        let mut notifier = Notifier::default();
         loop {
             match open_stream().await {
                 Ok(stream) => {
                     let _ = app.emit("daemon:online", true);
-                    let _ = pump_events(&app, stream).await;
+                    notifier.on_online(true);
+                    let _ = pump_events(&app, stream, &mut notifier).await;
                 }
-                Err(_) => {
-                    let _ = app.emit("daemon:online", false);
-                }
+                Err(_) => {}
             }
+            notifier.on_online(false);
+            notifier.check_offline(&app);
             let _ = app.emit("daemon:online", false);
             tokio::time::sleep(Duration::from_secs(2)).await;
         }

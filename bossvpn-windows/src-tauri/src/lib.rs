@@ -1,5 +1,6 @@
 mod credentials;
 mod ipc;
+mod notify;
 
 use bossvpn_core::{
     config::default_user_config_path, AppConfig, DoctorReport, LogEntry, RpcMethod,
@@ -92,6 +93,7 @@ async fn connect_vpn(
 
 #[tauri::command]
 async fn disconnect_vpn() -> Result<RuntimeSnapshot, String> {
+    let _guard = notify::UserDisconnectGuard::new();
     ipc::call(RpcMethod::Disconnect)
         .await
         .map_err(|e| e.to_string())
@@ -300,6 +302,7 @@ async fn install_service_uac(app: AppHandle) -> Result<(), String> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let show_item = MenuItem::with_id(app, "show", "打开管理面板", true, None::<&str>)?;
             let connect_item =

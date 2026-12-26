@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -14,6 +14,7 @@ use ipnet::Ipv4Net;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command as TokioCommand};
 use tokio::sync::{mpsc, Mutex};
+use zeroize::Zeroize;
 
 use super::{TunnelAdapter, TunnelCredentials, TunnelEvent};
 
@@ -269,8 +270,11 @@ impl OpenVpnCliAdapter {
         tokio::spawn(async move {
             let (read_half, mut write_half) = tokio::io::split(stream);
             let mut lines = BufReader::new(read_half).lines();
-            let mut pending_creds = creds;
+            let session_creds = creds;
             let mut auth_failed = false;
+            let mut rapid_auth_attempts: u32 = 0;
+            let mut last_auth_at: Option<Instant> = None;
+            let mut auth_replies: u32 = 0;
 
             let _ = write_half
                 .write_all(b"state on\nbytecount 2\nlog on\n")
@@ -291,22 +295,59 @@ impl OpenVpnCliAdapter {
                             match action {
                                 MgmtAction::HoldRelease => {
                                     let _ = write_half.write_all(b"hold release\n").await;
+                                    let _ = write_half.flush().await;
                                 }
                                 MgmtAction::NeedAuth => {
-                                    if let Some(c) = pending_creds.take() {
-                                        let u = escape_mgmt_value(&c.username);
-                                        let p = escape_mgmt_value(&c.password);
-                                        let cmd_u = format!("username \"Auth\" \"{u}\"\n");
-                                        let cmd_p = format!("password \"Auth\" \"{p}\"\n");
+                                    if let Some(ref c) = session_creds {
+                                        let now = Instant::now();
+                                        if last_auth_at
+                                            .map(|t| now.duration_since(t) > Duration::from_secs(30))
+                                            .unwrap_or(true)
+                                        {
+                                            rapid_auth_attempts = 0;
+                                        }
+                                        rapid_auth_attempts += 1;
+                                        last_auth_at = Some(now);
+                                        if rapid_auth_attempts > 3 {
+                                            auth_failed = true;
+                                            let _ = events
+                                                .send(TunnelEvent::AuthFailed {
+                                                    reason: "OpenVPN 连续多次请求认证但未通过，请检查用户名或密码".into(),
+                                                })
+                                                .await;
+                                            let _ = write_half.write_all(b"signal SIGTERM\n").await;
+                                            let _ = write_half.flush().await;
+                                            break;
+                                        }
+
+                                        let mut u = escape_mgmt_value(&c.username);
+                                        let mut p = escape_mgmt_value(&c.password);
+                                        let mut cmd_u = format!("username \"Auth\" \"{u}\"\n");
+                                        let mut cmd_p = format!("password \"Auth\" \"{p}\"\n");
                                         let _ = write_half.write_all(cmd_u.as_bytes()).await;
                                         let _ = write_half.write_all(cmd_p.as_bytes()).await;
                                         let _ = write_half.flush().await;
+                                        u.zeroize();
+                                        p.zeroize();
+                                        cmd_u.zeroize();
+                                        cmd_p.zeroize();
+
+                                        auth_replies += 1;
+                                        if auth_replies > 1 {
+                                            let _ = events
+                                                .send(TunnelEvent::Log {
+                                                    level: LogLevel::Info,
+                                                    line: format!("已自动响应 OpenVPN 密钥重协商 / 重连认证（第 {auth_replies} 次）"),
+                                                })
+                                                .await;
+                                        }
                                     } else {
                                         auth_failed = true;
                                         let _ = events.send(TunnelEvent::AuthFailed {
                                             reason: "OpenVPN 需要用户名和密码，但未提供凭据（请在系统凭据库中保存）".into(),
                                         }).await;
                                         let _ = write_half.write_all(b"signal SIGTERM\n").await;
+                                        let _ = write_half.flush().await;
                                         break;
                                     }
                                 }
@@ -319,6 +360,7 @@ impl OpenVpnCliAdapter {
                                 MgmtAction::State { state, desc, local_ip } => {
                                     match state.as_str() {
                                         "CONNECTED" => {
+                                            rapid_auth_attempts = 0;
                                             let ip = local_ip.unwrap_or_default();
                                             let utun = if ip.is_empty() {
                                                 None
@@ -355,6 +397,11 @@ impl OpenVpnCliAdapter {
                                     let _ = events.send(TunnelEvent::Traffic { bytes_in, bytes_out }).await;
                                 }
                                 MgmtAction::Log { level, message } => {
+                                    if message.contains("TLS: move_session")
+                                        || message.contains("Initialization Sequence Completed")
+                                    {
+                                        rapid_auth_attempts = 0;
+                                    }
                                     let _ = events.send(TunnelEvent::Log { level, line: message }).await;
                                 }
                                 MgmtAction::Fatal(msg) => {
@@ -668,5 +715,128 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    async fn read_mgmt_line(reader: &mut BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>) -> String {
+        let mut line = String::new();
+        let n = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+            .await
+            .expect("timed out reading management line")
+            .expect("failed reading management line");
+        assert!(n > 0, "unexpected EOF on management stream");
+        line.trim_end_matches(&['\r', '\n'][..]).to_string()
+    }
+
+    #[tokio::test]
+    async fn reanswers_need_auth_on_tls_soft_reset_and_reconnect() {
+        let (daemon_stream, mock_ovpn) = tokio::io::duplex(4096);
+        let (mock_read, mut mock_write) = tokio::io::split(mock_ovpn);
+        let mut reader = BufReader::new(mock_read);
+        let (ev_tx, mut ev_rx) = mpsc::channel(64);
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let session_ref = Arc::new(Mutex::new(None));
+
+        OpenVpnCliAdapter::spawn_mgmt_loop(
+            daemon_stream,
+            Some(TunnelCredentials {
+                username: "alice".into(),
+                password: "s3cr3t".into(),
+            }),
+            ev_tx,
+            stop_rx,
+            session_ref,
+        );
+
+        assert_eq!(read_mgmt_line(&mut reader).await, "state on");
+        assert_eq!(read_mgmt_line(&mut reader).await, "bytecount 2");
+        assert_eq!(read_mgmt_line(&mut reader).await, "log on");
+
+        mock_write
+            .write_all(b">HOLD:Waiting for hold release:0\n>PASSWORD:Need 'Auth' username/password\n")
+            .await
+            .unwrap();
+        assert_eq!(read_mgmt_line(&mut reader).await, "hold release");
+        assert_eq!(read_mgmt_line(&mut reader).await, "username \"Auth\" \"alice\"");
+        assert_eq!(read_mgmt_line(&mut reader).await, "password \"Auth\" \"s3cr3t\"");
+
+        mock_write
+            .write_all(b">STATE:1700000000,CONNECTED,SUCCESS,10.8.0.11,203.0.113.10,19797,,\n")
+            .await
+            .unwrap();
+
+        // Simulate 1-hour TLS soft reset requiring re-authentication.
+        mock_write
+            .write_all(b">LOG:1700003600,I,TLS: soft reset sec=3600/3600\n>PASSWORD:Need 'Auth' username/password\n")
+            .await
+            .unwrap();
+        assert_eq!(read_mgmt_line(&mut reader).await, "username \"Auth\" \"alice\"");
+        assert_eq!(read_mgmt_line(&mut reader).await, "password \"Auth\" \"s3cr3t\"");
+
+        // Simulate subsequent successful session promotion + another reconnect auth prompt.
+        mock_write
+            .write_all(b">LOG:1700003601,I,TLS: move_session: dest=TM_ACTIVE src=TM_INITIAL\n>PASSWORD:Need 'Auth' username/password\n")
+            .await
+            .unwrap();
+        assert_eq!(read_mgmt_line(&mut reader).await, "username \"Auth\" \"alice\"");
+        assert_eq!(read_mgmt_line(&mut reader).await, "password \"Auth\" \"s3cr3t\"");
+
+        stop_tx.send(()).unwrap();
+        assert_eq!(read_mgmt_line(&mut reader).await, "signal SIGTERM");
+
+        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(200), ev_rx.recv()).await {
+            assert!(
+                !matches!(ev, TunnelEvent::AuthFailed { .. }),
+                "unexpected AuthFailed during soft reset: {ev:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn aborts_after_repeated_rapid_auth_prompts_without_success() {
+        let (daemon_stream, mock_ovpn) = tokio::io::duplex(4096);
+        let (mock_read, mut mock_write) = tokio::io::split(mock_ovpn);
+        let mut reader = BufReader::new(mock_read);
+        let (ev_tx, mut ev_rx) = mpsc::channel(64);
+        let (_stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let session_ref = Arc::new(Mutex::new(None));
+
+        OpenVpnCliAdapter::spawn_mgmt_loop(
+            daemon_stream,
+            Some(TunnelCredentials {
+                username: "alice".into(),
+                password: "wrong".into(),
+            }),
+            ev_tx,
+            stop_rx,
+            session_ref,
+        );
+
+        assert_eq!(read_mgmt_line(&mut reader).await, "state on");
+        assert_eq!(read_mgmt_line(&mut reader).await, "bytecount 2");
+        assert_eq!(read_mgmt_line(&mut reader).await, "log on");
+
+        for _ in 0..3 {
+            mock_write
+                .write_all(b">PASSWORD:Need 'Auth' username/password\n")
+                .await
+                .unwrap();
+            assert_eq!(read_mgmt_line(&mut reader).await, "username \"Auth\" \"alice\"");
+            assert_eq!(read_mgmt_line(&mut reader).await, "password \"Auth\" \"wrong\"");
+        }
+
+        // 4th prompt within 30s without CONNECTED or TLS: move_session aborts safely.
+        mock_write
+            .write_all(b">PASSWORD:Need 'Auth' username/password\n")
+            .await
+            .unwrap();
+        assert_eq!(read_mgmt_line(&mut reader).await, "signal SIGTERM");
+
+        let mut saw_auth_failed = false;
+        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(200), ev_rx.recv()).await {
+            if matches!(ev, TunnelEvent::AuthFailed { .. }) {
+                saw_auth_failed = true;
+            }
+        }
+        assert!(saw_auth_failed, "expected AuthFailed on repeated rapid auth prompts");
     }
 }
