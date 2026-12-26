@@ -1,0 +1,22 @@
+.DS_Store
+*.log
+
+# Shared Rust core
+core/target/
+
+# macOS project
+bossvpn-macos/BossVPNApp/.build/
+bossvpn-macos/dist/
+bossvpn-macos/BossVPNApp/Resources/AppIcon.icns
+bossvpn-macos/BossVPNApp/Resources/AppIcon.iconset/
+
+# Windows project
+bossvpn-windows/node_modules/
+bossvpn-windows/dist-web/
+bossvpn-windows/dist/
+bossvpn-windows/src-tauri/target/
+bossvpn-windows/src-tauri/resources/
+bossvpn-windows/src-tauri/gen/
+
+# Local legacy backup (never pushed)
+legacy-backup/

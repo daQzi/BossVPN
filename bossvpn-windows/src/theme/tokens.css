@@ -1,0 +1,250 @@
+:root {
+  /* Jewel Facet — dark stage (native sole mode) */
+  --jf-stage: #111111;
+  --jf-raised: #1b1b1d;
+  --jf-well: #232326;
+  --jf-hairline: #2a2a2d;
+
+  --jf-ink: #ffffff;
+  --jf-on-jewel-caption: rgba(255, 255, 255, 0.78);
+  --jf-on-jewel-chip: rgba(255, 255, 255, 0.14);
+  --jf-unselected-chip-text: rgba(255, 255, 255, 0.8);
+  --jf-secondary: #a3a3a8;
+  --jf-tertiary: #6c6c72;
+  --jf-etch: rgba(255, 255, 255, 0.15);
+  --jf-amber-gold: #f2c14e;
+
+  /* Four jewel families + amber notice */
+  --jf-teal: #0f5a55;
+  --jf-teal-deep: #0b3f3c;
+  --jf-violet: #8a63c9;
+  --jf-violet-deep: #6a4ba3;
+  --jf-plum: #8e3a5e;
+  --jf-plum-deep: #6e2b48;
+  --jf-navy: #14326b;
+  --jf-navy-deep: #0e2350;
+  --jf-amber: #6b5216;
+  --jf-amber-deep: #54400f;
+
+  /* Radii */
+  --jf-radius-swatch: 14px;
+  --jf-radius-field: 14px;
+  --jf-radius-chip: 22px;
+  --jf-radius-card: 28px;
+  --jf-radius-tile: 32px;
+  --jf-radius-pill: 9999px;
+
+  /* Spacing */
+  --jf-margin: 20px;
+  --jf-tile-gap: 12px;
+  --jf-chip-gap: 8px;
+  --jf-section-gap: 20px;
+
+  /* Fonts */
+  --jf-font-serif: "New York", "Georgia", "Songti SC", "STSong", serif;
+  --jf-font-sans: "Segoe UI", "PingFang SC", "Microsoft YaHei UI", -apple-system, sans-serif;
+  --jf-font-mono: "Cascadia Mono", "Consolas", "SF Mono", ui-monospace, monospace;
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  background-color: var(--jf-stage);
+  color: var(--jf-ink);
+  font-family: var(--jf-font-sans);
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+  user-select: none;
+}
+
+.jf-selectable {
+  user-select: text;
+}
+
+.jf-scroll-shell {
+  width: 100%;
+  height: 100%;
+  overflow-y: auto;
+  padding: 20px var(--jf-margin) 108px;
+}
+
+.jf-scroll-shell::-webkit-scrollbar {
+  width: 6px;
+}
+.jf-scroll-shell::-webkit-scrollbar-track {
+  background: transparent;
+}
+.jf-scroll-shell::-webkit-scrollbar-thumb {
+  background: var(--jf-well);
+  border-radius: 999px;
+}
+
+.jf-display {
+  font-family: var(--jf-font-serif);
+  font-size: 32px;
+  font-weight: 700;
+  line-height: 1.1;
+  letter-spacing: -0.6px;
+  color: var(--jf-ink);
+}
+
+.jf-page-title {
+  font-family: var(--jf-font-serif);
+  font-size: 30px;
+  font-weight: 700;
+  line-height: 1.12;
+  letter-spacing: -0.5px;
+  color: var(--jf-ink);
+}
+
+.jf-section-title {
+  font-family: var(--jf-font-serif);
+  font-size: 19px;
+  font-weight: 700;
+  color: var(--jf-ink);
+}
+
+.jf-row-title {
+  font-family: var(--jf-font-serif);
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--jf-ink);
+}
+
+.jf-hero-figure {
+  font-family: var(--jf-font-serif);
+  font-size: 44px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: -1px;
+  font-variant-numeric: tabular-nums;
+  color: var(--jf-ink);
+}
+
+.jf-body {
+  font-size: 14px;
+  line-height: 1.4;
+  color: var(--jf-secondary);
+}
+
+.jf-meta {
+  font-size: 13px;
+  color: var(--jf-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+.jf-caption {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--jf-tertiary);
+}
+
+.jf-mono {
+  font-family: var(--jf-font-mono);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.jf-press {
+  transition: transform 0.14s ease-out;
+  cursor: pointer;
+}
+.jf-press:active:not(:disabled) {
+  transform: scale(0.97);
+}
+.jf-press:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.jf-input {
+  width: 100%;
+  height: 40px;
+  padding: 0 14px;
+  border-radius: var(--jf-radius-field);
+  border: 1px solid var(--jf-hairline);
+  background: var(--jf-well);
+  color: var(--jf-ink);
+  font-family: var(--jf-font-sans);
+  font-size: 14px;
+  outline: none;
+}
+.jf-input.mono {
+  font-family: var(--jf-font-mono);
+  font-size: 12.5px;
+}
+.jf-input::placeholder {
+  color: var(--jf-tertiary);
+}
+.jf-input:focus {
+  border-color: rgba(255, 255, 255, 0.35);
+}
+
+.jf-textarea {
+  width: 100%;
+  min-height: 210px;
+  padding: 12px;
+  border-radius: var(--jf-radius-field);
+  border: 1px solid var(--jf-hairline);
+  background: var(--jf-well);
+  color: var(--jf-ink);
+  font-family: var(--jf-font-mono);
+  font-size: 12.5px;
+  line-height: 1.45;
+  resize: vertical;
+  outline: none;
+}
+.jf-textarea:focus {
+  border-color: rgba(255, 255, 255, 0.35);
+}
+
+.jf-switch {
+  position: relative;
+  width: 40px;
+  height: 22px;
+  border-radius: 999px;
+  background: var(--jf-well);
+  border: 1px solid var(--jf-hairline);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.16s ease;
+}
+.jf-switch.on {
+  background: var(--jf-ink);
+  border-color: var(--jf-ink);
+}
+.jf-switch-knob {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--jf-ink);
+  transition: transform 0.16s ease, background 0.16s ease;
+}
+.jf-switch.on .jf-switch-knob {
+  transform: translateX(18px);
+  background: var(--jf-stage);
+}
+
+.jf-code-box {
+  background: var(--jf-well);
+  border-radius: var(--jf-radius-field);
+  padding: 12px 14px;
+  font-family: var(--jf-font-mono);
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--jf-secondary);
+  white-space: pre-wrap;
+  word-break: break-all;
+  user-select: text;
+}

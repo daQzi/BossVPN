@@ -1,0 +1,527 @@
+#[cfg(not(target_os = "windows"))]
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, Result};
+use bossvpn_core::{
+    save_config_atomic, AppConfig, CA_COMMON_NAME, DEFAULT_CA_DIR, DEFAULT_DAEMON_BIN,
+    DEFAULT_RUNTIME_DIR, DEFAULT_SOCKET_PATH, HOSTS_BEGIN_MARKER, HOSTS_END_MARKER,
+    HOSTS_ORIGINAL_PATH, HOSTS_STATE_PATH,
+};
+
+#[cfg(unix)]
+fn require_root() -> Result<()> {
+    let euid = unsafe { libc::geteuid() };
+    if euid != 0 {
+        anyhow::bail!("此命令需要管理员权限，请使用 sudo 运行");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn lookup_user_info(username: &str) -> Result<(u32, u32, PathBuf)> {
+    let c_name = std::ffi::CString::new(username)?;
+    unsafe {
+        let pw = libc::getpwnam(c_name.as_ptr());
+        if pw.is_null() {
+            anyhow::bail!("找不到系统用户: {username}");
+        }
+        let uid = (*pw).pw_uid;
+        let gid = (*pw).pw_gid;
+        let home = std::ffi::CStr::from_ptr((*pw).pw_dir)
+            .to_string_lossy()
+            .into_owned();
+        Ok((uid, gid, PathBuf::from(home)))
+    }
+}
+
+#[cfg(unix)]
+fn chown_path(path: &Path, uid: u32, gid: u32) {
+    let _ = Command::new("/usr/sbin/chown")
+        .args([format!("{uid}:{gid}")])
+        .arg(path)
+        .status();
+}
+
+#[cfg(unix)]
+pub fn install_daemon(
+    target_user: Option<String>,
+    _config_override: Option<PathBuf>,
+    binary_override: Option<PathBuf>,
+) -> Result<()> {
+    use bossvpn_core::{
+        DEFAULT_CLI_INSTALL_PATH, DEFAULT_CLI_MARKER_PATH, DEFAULT_DAEMON_LABEL,
+        DEFAULT_DAEMON_LIBEXEC_DIR, DEFAULT_DAEMON_PLIST, DEFAULT_LEGACY_DAEMON_BIN,
+    };
+    use chrono::Local;
+
+    require_root()?;
+
+    let user = target_user
+        .or_else(|| std::env::var("SUDO_USER").ok())
+        .ok_or_else(|| anyhow::anyhow!("请通过 --user <username> 指定桌面用户"))?;
+    let (uid, gid, home) = lookup_user_info(&user)?;
+    let config_dir = home.join(".config").join("bossvpn");
+    let config_path = config_dir.join("config.json");
+
+    if !config_path.exists() {
+        println!(
+            "未找到已有配置，正在创建公司默认模板: {}",
+            config_path.display()
+        );
+        fs::create_dir_all(config_dir.join("profiles"))?;
+        let template = AppConfig::company_default_template();
+        save_config_atomic(&config_path, &template)?;
+        chown_path(&config_dir, uid, gid);
+        chown_path(&config_dir.join("profiles"), uid, gid);
+        chown_path(&config_path, uid, gid);
+    }
+
+    let daemon_src = binary_override.unwrap_or_else(|| {
+        let exe = std::env::current_exe().unwrap_or_default();
+        exe.parent()
+            .map(|p| p.join("bossvpnd"))
+            .unwrap_or_else(|| PathBuf::from("bossvpnd"))
+    });
+    if !daemon_src.exists() {
+        anyhow::bail!("未找到 bossvpnd 二进制: {}", daemon_src.display());
+    }
+
+    let backup_dir = PathBuf::from("/var/backups/company-network").join(format!(
+        "bossvpn-install-{}",
+        Local::now().format("%Y%m%d-%H%M%S")
+    ));
+    fs::create_dir_all(&backup_dir)?;
+    let _ = fs::copy("/etc/hosts", backup_dir.join("hosts"));
+    let _ = fs::copy("/etc/pf.conf", backup_dir.join("pf.conf"));
+
+    let gui_domain = format!("gui/{uid}");
+    let _ = gui_domain;
+    let legacy_sys = home.join("bin/company-network-system");
+    if legacy_sys.exists() {
+        println!("正在卸载旧版 PF 规则与 hosts 区块...");
+        let _ = Command::new(&legacy_sys).arg("uninstall").status();
+    }
+
+    let libexec_dir = PathBuf::from(DEFAULT_DAEMON_LIBEXEC_DIR);
+    fs::create_dir_all(&libexec_dir)?;
+    let daemon_dest = PathBuf::from(DEFAULT_DAEMON_BIN);
+    fs::copy(&daemon_src, &daemon_dest).with_context(|| {
+        format!(
+            "install {} -> {}",
+            daemon_src.display(),
+            daemon_dest.display()
+        )
+    })?;
+    fs::set_permissions(&daemon_dest, fs::Permissions::from_mode(0o755))?;
+    let _ = fs::remove_file(DEFAULT_LEGACY_DAEMON_BIN);
+
+    if let Some(src_bin_dir) = daemon_src.parent() {
+        let ovpn_src = src_bin_dir.join("openvpn");
+        if ovpn_src.exists() {
+            let ovpn_dest = libexec_dir.join("openvpn");
+            fs::copy(&ovpn_src, &ovpn_dest)?;
+            fs::set_permissions(&ovpn_dest, fs::Permissions::from_mode(0o755))?;
+            println!("已安装内置 OpenVPN 内核: {}", ovpn_dest.display());
+
+            if let Some(src_resources) = src_bin_dir.parent() {
+                let lib_src_dir = src_resources.join("lib");
+                if lib_src_dir.is_dir() {
+                    let lib_dest_dir = libexec_dir.join("lib");
+                    fs::create_dir_all(&lib_dest_dir)?;
+                    for entry in fs::read_dir(&lib_src_dir)? {
+                        let entry = entry?;
+                        let path = entry.path();
+                        if path.extension().and_then(|s| s.to_str()) == Some("dylib") {
+                            let dest = lib_dest_dir.join(entry.file_name());
+                            fs::copy(&path, &dest)?;
+                            fs::set_permissions(&dest, fs::Permissions::from_mode(0o644))?;
+                        }
+                    }
+                    println!("已安装内置 OpenVPN 动态库: {}", lib_dest_dir.display());
+                }
+            }
+        }
+
+        let cli_src = src_bin_dir.join("bossvpn");
+        let chosen_cli = if cli_src.exists() {
+            Some(cli_src)
+        } else {
+            std::env::current_exe().ok()
+        };
+        if let Some(src_cli) = chosen_cli {
+            let cli_dest = PathBuf::from(DEFAULT_CLI_INSTALL_PATH);
+            if let Some(parent) = cli_dest.parent() {
+                if fs::create_dir_all(parent).is_ok() && fs::copy(&src_cli, &cli_dest).is_ok() {
+                    let _ = fs::set_permissions(&cli_dest, fs::Permissions::from_mode(0o755));
+                    let _ = fs::write(DEFAULT_CLI_MARKER_PATH, "installed\n");
+                }
+            }
+        }
+    }
+
+    fs::create_dir_all(DEFAULT_RUNTIME_DIR)?;
+    let _ = Command::new("/usr/sbin/chown")
+        .args(["root:staff", DEFAULT_RUNTIME_DIR])
+        .status();
+    fs::set_permissions(DEFAULT_RUNTIME_DIR, fs::Permissions::from_mode(0o750))?;
+
+    let log_dir = PathBuf::from("/var/log/bossvpn");
+    fs::create_dir_all(&log_dir)?;
+    let plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{DEFAULT_DAEMON_LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{DEFAULT_DAEMON_BIN}</string>
+        <string>--config</string>
+        <string>{}</string>
+        <string>--socket</string>
+        <string>{DEFAULT_SOCKET_PATH}</string>
+        <string>--runtime-dir</string>
+        <string>{DEFAULT_RUNTIME_DIR}</string>
+        <string>--ca-dir</string>
+        <string>{DEFAULT_CA_DIR}</string>
+        <string>--allowed-uid</string>
+        <string>{uid}</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+    <key>StandardOutPath</key>
+    <string>/var/log/bossvpn/daemon.stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/log/bossvpn/daemon.stderr.log</string>
+</dict>
+</plist>
+"#,
+        config_path.display()
+    );
+    fs::write(DEFAULT_DAEMON_PLIST, plist)?;
+    fs::set_permissions(DEFAULT_DAEMON_PLIST, fs::Permissions::from_mode(0o644))?;
+
+    let _ = Command::new("/bin/launchctl")
+        .args(["bootout", &format!("system/{DEFAULT_DAEMON_LABEL}")])
+        .status();
+    let status = Command::new("/bin/launchctl")
+        .args(["bootstrap", "system", DEFAULT_DAEMON_PLIST])
+        .status()
+        .context("launchctl bootstrap BossVPN daemon")?;
+    if !status.success() {
+        anyhow::bail!("launchctl bootstrap failed with {status}");
+    }
+
+    let ca_cert = Path::new(DEFAULT_CA_DIR).join("root.crt");
+    for _ in 0..20 {
+        if ca_cert.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    if ca_cert.exists() {
+        println!("正在信任 BossVPN Local CA ({})...", ca_cert.display());
+        let trust_status = Command::new("/usr/bin/security")
+            .args([
+                "add-trusted-cert",
+                "-d",
+                "-r",
+                "trustRoot",
+                "-k",
+                "/Library/Keychains/System.keychain",
+            ])
+            .arg(&ca_cert)
+            .status();
+        if !matches!(trust_status, Ok(s) if s.success()) {
+            eprintln!("警告：自动信任本地 CA 失败，可稍后手工执行: sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain \"{}\"", ca_cert.display());
+        }
+    }
+
+    println!("BossVPN 守护进程安装完成！");
+    println!("备份目录: {}", backup_dir.display());
+    println!("验证命令: bossvpn doctor");
+    Ok(())
+}
+
+#[cfg(unix)]
+pub fn uninstall_daemon() -> Result<()> {
+    use bossvpn_core::{
+        DEFAULT_CLI_INSTALL_PATH, DEFAULT_CLI_MARKER_PATH, DEFAULT_DAEMON_LABEL,
+        DEFAULT_DAEMON_LIBEXEC_DIR, DEFAULT_DAEMON_PLIST, DEFAULT_LEGACY_DAEMON_BIN,
+    };
+    require_root()?;
+
+    let _ = Command::new("/bin/launchctl")
+        .args(["bootout", &format!("system/{DEFAULT_DAEMON_LABEL}")])
+        .status();
+    let _ = fs::remove_file(DEFAULT_DAEMON_PLIST);
+    if Path::new(DEFAULT_CLI_MARKER_PATH).exists() {
+        let _ = fs::remove_file(DEFAULT_CLI_INSTALL_PATH);
+    }
+    let _ = fs::remove_file(DEFAULT_LEGACY_DAEMON_BIN);
+    let _ = fs::remove_dir_all(DEFAULT_DAEMON_LIBEXEC_DIR);
+    let _ = fs::remove_dir_all(DEFAULT_RUNTIME_DIR);
+
+    let ca_cert = Path::new(DEFAULT_CA_DIR).join("root.crt");
+    if ca_cert.exists() {
+        let _ = Command::new("/usr/bin/security")
+            .args(["remove-trusted-cert", "-d"])
+            .arg(&ca_cert)
+            .status();
+    }
+    let _ = Command::new("/usr/bin/security")
+        .args([
+            "delete-certificate",
+            "-c",
+            CA_COMMON_NAME,
+            "/Library/Keychains/System.keychain",
+        ])
+        .status();
+
+    if let Ok(existing) = fs::read_to_string("/etc/hosts") {
+        let mut out = String::new();
+        let mut skip = false;
+        for line in existing.lines() {
+            let t = line.trim();
+            if t == HOSTS_BEGIN_MARKER {
+                skip = true;
+                continue;
+            }
+            if t == HOSTS_END_MARKER {
+                skip = false;
+                continue;
+            }
+            if !skip {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        if let Ok(orig) = fs::read_to_string(HOSTS_ORIGINAL_PATH) {
+            if !orig.trim().is_empty() {
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(&orig);
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+        }
+        fs::write("/etc/hosts", out)?;
+        let _ = fs::remove_file(HOSTS_STATE_PATH);
+        let _ = fs::remove_file(HOSTS_ORIGINAL_PATH);
+        let _ = Command::new("/usr/bin/dscacheutil")
+            .arg("-flushcache")
+            .status();
+        let _ = Command::new("/usr/bin/killall")
+            .args(["-HUP", "mDNSResponder"])
+            .status();
+    }
+
+    println!("BossVPN 守护进程已卸载，/etc/hosts 与本地根证书已清理。");
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn install_daemon(
+    _target_user: Option<String>,
+    config_override: Option<PathBuf>,
+    binary_override: Option<PathBuf>,
+) -> Result<()> {
+    use bossvpn_core::{
+        DEFAULT_BACKUP_ROOT, DEFAULT_HOSTS_FILE, DEFAULT_WINDOWS_SERVICE_NAME,
+    };
+    use chrono::Local;
+    use std::fs;
+    use std::os::windows::process::CommandExt;
+
+    let install_dir = PathBuf::from(r"C:\Program Files\BossVPN");
+    fs::create_dir_all(&install_dir)?;
+    fs::create_dir_all(DEFAULT_RUNTIME_DIR)?;
+    fs::create_dir_all(DEFAULT_CA_DIR)?;
+
+    let config_path =
+        config_override.unwrap_or_else(bossvpn_core::config::default_user_config_path);
+    if !config_path.exists() {
+        if let Some(parent) = config_path.parent() {
+            fs::create_dir_all(parent.join("profiles"))?;
+        }
+        let template = AppConfig::company_default_template();
+        save_config_atomic(&config_path, &template)?;
+        println!("已生成默认公司配置模板: {}", config_path.display());
+    }
+
+    let daemon_src = binary_override.unwrap_or_else(|| {
+        let exe = std::env::current_exe().unwrap_or_default();
+        exe.parent()
+            .map(|p| p.join("bossvpnd.exe"))
+            .unwrap_or_else(|| PathBuf::from("bossvpnd.exe"))
+    });
+    if !daemon_src.exists() {
+        anyhow::bail!("未找到 bossvpnd.exe: {}", daemon_src.display());
+    }
+
+    // Backup Windows hosts file
+    let backup_dir = PathBuf::from(DEFAULT_BACKUP_ROOT).join(format!(
+        "install-{}",
+        Local::now().format("%Y%m%d-%H%M%S")
+    ));
+    let _ = fs::create_dir_all(&backup_dir);
+    let _ = fs::copy(DEFAULT_HOSTS_FILE, backup_dir.join("hosts"));
+
+    // Stop existing service before replacing binaries
+    let _ = Command::new("sc.exe")
+        .args(["stop", DEFAULT_WINDOWS_SERVICE_NAME])
+        .creation_flags(0x0800_0000)
+        .status();
+    std::thread::sleep(std::time::Duration::from_millis(600));
+
+    let daemon_dest = PathBuf::from(DEFAULT_DAEMON_BIN);
+    fs::copy(&daemon_src, &daemon_dest)?;
+
+    if let Some(src_dir) = daemon_src.parent() {
+        let cli_src = src_dir.join("bossvpn.exe");
+        if cli_src.exists() {
+            let _ = fs::copy(&cli_src, install_dir.join("bossvpn.exe"));
+        }
+        let ovpn_src_dir = src_dir.join("openvpn");
+        if ovpn_src_dir.is_dir() {
+            let ovpn_dest_dir = install_dir.join("openvpn");
+            fs::create_dir_all(&ovpn_dest_dir)?;
+            for entry in fs::read_dir(&ovpn_src_dir)? {
+                let entry = entry?;
+                let p = entry.path();
+                if p.is_file() {
+                    let _ = fs::copy(&p, ovpn_dest_dir.join(entry.file_name()));
+                }
+            }
+            println!("已安装内置 OpenVPN 目录: {}", ovpn_dest_dir.display());
+        }
+    }
+
+    let _ = Command::new("sc.exe")
+        .args(["delete", DEFAULT_WINDOWS_SERVICE_NAME])
+        .creation_flags(0x0800_0000)
+        .status();
+
+    let bin_path_arg = format!(
+        "\"{}\" --service --config \"{}\" --socket \"{}\" --runtime-dir \"{}\" --ca-dir \"{}\"",
+        daemon_dest.display(),
+        config_path.display(),
+        DEFAULT_SOCKET_PATH,
+        DEFAULT_RUNTIME_DIR,
+        DEFAULT_CA_DIR
+    );
+    let create_status = Command::new("sc.exe")
+        .args([
+            "create",
+            DEFAULT_WINDOWS_SERVICE_NAME,
+            &format!("binPath= {bin_path_arg}"),
+            "start= auto",
+            "DisplayName= BossVPN Daemon Service",
+        ])
+        .creation_flags(0x0800_0000)
+        .status()
+        .context("sc.exe create BossVPNService")?;
+    if !create_status.success() {
+        anyhow::bail!("创建 Windows 服务失败 (请以管理员身份运行): {create_status}");
+    }
+
+    let start_status = Command::new("sc.exe")
+        .args(["start", DEFAULT_WINDOWS_SERVICE_NAME])
+        .creation_flags(0x0800_0000)
+        .status()
+        .context("sc.exe start BossVPNService")?;
+    if !start_status.success() {
+        anyhow::bail!("启动 Windows 服务失败: {start_status}");
+    }
+
+    let ca_cert = Path::new(DEFAULT_CA_DIR).join("root.crt");
+    for _ in 0..20 {
+        if ca_cert.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    if ca_cert.exists() {
+        let _ = Command::new("certutil")
+            .args(["-addstore", "-f", "Root"])
+            .arg(&ca_cert)
+            .creation_flags(0x0800_0000)
+            .status();
+    }
+
+    println!("BossVPN Windows 服务安装并启动成功！");
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn uninstall_daemon() -> Result<()> {
+    use bossvpn_core::{DEFAULT_HOSTS_FILE, DEFAULT_WINDOWS_SERVICE_NAME};
+    use std::fs;
+    use std::os::windows::process::CommandExt;
+
+    let _ = Command::new("sc.exe")
+        .args(["stop", DEFAULT_WINDOWS_SERVICE_NAME])
+        .creation_flags(0x0800_0000)
+        .status();
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    let _ = Command::new("sc.exe")
+        .args(["delete", DEFAULT_WINDOWS_SERVICE_NAME])
+        .creation_flags(0x0800_0000)
+        .status();
+
+    let _ = Command::new("certutil")
+        .args(["-delstore", "Root", CA_COMMON_NAME])
+        .creation_flags(0x0800_0000)
+        .status();
+
+    if let Ok(existing) = fs::read_to_string(DEFAULT_HOSTS_FILE) {
+        let mut out = String::new();
+        let mut skip = false;
+        for line in existing.lines() {
+            let t = line.trim();
+            if t == HOSTS_BEGIN_MARKER {
+                skip = true;
+                continue;
+            }
+            if t == HOSTS_END_MARKER {
+                skip = false;
+                continue;
+            }
+            if !skip {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        if let Ok(orig) = fs::read_to_string(HOSTS_ORIGINAL_PATH) {
+            if !orig.trim().is_empty() {
+                out.push_str(&orig);
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+        }
+        let _ = fs::write(DEFAULT_HOSTS_FILE, out);
+        let _ = fs::remove_file(HOSTS_STATE_PATH);
+        let _ = fs::remove_file(HOSTS_ORIGINAL_PATH);
+        let _ = Command::new("ipconfig")
+            .arg("/flushdns")
+            .creation_flags(0x0800_0000)
+            .status();
+    }
+
+    let _ = fs::remove_dir_all(DEFAULT_RUNTIME_DIR);
+    let _ = fs::remove_dir_all(r"C:\Program Files\BossVPN");
+    println!("BossVPN Windows 服务已卸载，hosts 与本地根证书已清理。");
+    Ok(())
+}

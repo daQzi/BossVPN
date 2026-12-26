@@ -1,0 +1,43 @@
+[package]
+name = "bossvpnd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "bossvpnd"
+path = "src/main.rs"
+
+[dependencies]
+bossvpn-core.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+hyper-rustls.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+arc-swap.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+rcgen.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ipnet.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap.workspace = true
+libc.workspace = true
+zeroize.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+url.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+getrandom.workspace = true
+windows-service.workspace = true
+windows-sys.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

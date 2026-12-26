@@ -1,0 +1,53 @@
+name: Build BossVPN Windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    paths:
+      - "core/**"
+      - "bossvpn-windows/**"
+      - ".github/workflows/build-windows.yml"
+
+jobs:
+  build-windows-nsis:
+    runs-on: windows-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            core -> target
+            bossvpn-windows/src-tauri -> target
+
+      - name: Install OpenVPN (for bundling openvpn.exe + WinTUN DLLs)
+        shell: pwsh
+        run: |
+          winget install --id OpenVPNTechnologies.OpenVPN --exact --silent --accept-package-agreements --accept-source-agreements || Write-Warning "winget OpenVPN install skipped"
+          if (-not (Test-Path "C:\Program Files\OpenVPN\bin\openvpn.exe")) {
+            choco install openvpn -y || Write-Warning "choco OpenVPN install skipped"
+          }
+
+      - name: Build BossVPN Windows NSIS installer
+        shell: pwsh
+        run: ./bossvpn-windows/scripts/build-windows.ps1
+
+      - name: Upload NSIS installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BossVPN-windows-x64-setup
+          path: bossvpn-windows/dist/*setup.exe
+          if-no-files-found: error
