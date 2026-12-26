@@ -292,14 +292,14 @@ final class AppStore {
     }
 
     var statusLabel: String {
-        if !isConnectedToDaemon { return "守护进程未启动" }
+        if !isConnectedToDaemon { return "服务未启动" }
         switch snapshot.status {
-        case .vpnReady: return "VPN 已连接"
-        case .localReady: return "本地直连"
-        case .connecting: return "正在连接 VPN…"
-        case .reconnecting: return "VPN 重连中…"
-        case .disconnecting: return "正在断开…"
-        case .degraded: return "异常"
+        case .vpnReady: return "已连接"
+        case .localReady: return "未连接"
+        case .connecting: return "连接中…"
+        case .reconnecting: return "重连中…"
+        case .disconnecting: return "断开中…"
+        case .degraded: return snapshot.proxyHttpListening ? "未连接" : "本地代理未就绪"
         }
     }
 }

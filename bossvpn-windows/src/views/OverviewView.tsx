@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
+  AlertCircle,
   ClipboardPaste,
   Download,
   FilePlus2,
@@ -140,18 +141,40 @@ export function OverviewView({
   const shownLinks = visibleQuickLinks(config, snapshot.activeRoute, showAllLinks);
 
   const headline = !online
-    ? "BossVPN 服务尚未启动"
+    ? "服务未启动"
     : snapshot.status === "VPN_READY"
-      ? "公司隧道已连接"
+      ? "已连接公司 VPN"
       : snapshot.status === "CONNECTING"
-        ? "正在建立安全隧道"
+        ? "正在连接 VPN…"
         : snapshot.status === "RECONNECTING"
-          ? "正在重新连接隧道"
+          ? "正在重连 VPN…"
           : snapshot.status === "DISCONNECTING"
-            ? "正在切回本地线路"
+            ? "正在断开 VPN…"
             : snapshot.status === "DEGRADED"
-              ? "连接状态异常"
-              : "当前处于本地直连";
+              ? snapshot.proxyHttpListening
+                ? "未连接"
+                : "本地代理未就绪"
+              : "未连接";
+
+  const vpnTileSubtitle = !online
+    ? "服务未启动"
+    : snapshot.status === "VPN_READY"
+      ? `${snapshot.tunnelIp ?? "已连接"} · 查看日志`
+      : snapshot.status === "CONNECTING" || snapshot.status === "RECONNECTING"
+        ? "正在连接 · 查看日志"
+        : snapshot.status === "DISCONNECTING"
+          ? "正在断开 · 查看日志"
+          : "未连接 · 查看日志";
+
+  const vpnTileBadge = !online
+    ? "离线"
+    : snapshot.status === "VPN_READY"
+      ? "已连接"
+      : snapshot.status === "CONNECTING" || snapshot.status === "RECONNECTING"
+        ? "连接中"
+        : snapshot.status === "DISCONNECTING"
+          ? "断开中"
+          : "未连接";
 
   const subtitle = !online
     ? "点击下方按钮完成 Windows 服务安装（无需安装 OpenVPN Connect）"
@@ -272,12 +295,57 @@ export function OverviewView({
         </button>
       </div>
 
-      {/* Display title */}
-      <div>
-        <div className="jf-display">{headline}</div>
-        <div className="jf-body" style={{ marginTop: 6, fontVariantNumeric: "tabular-nums" }}>
-          {subtitle}
+      {/* Display title + sole explicit VPN toggle capsule */}
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 16,
+        }}
+      >
+        <div style={{ minWidth: 0, flex: 1 }}>
+          <div className="jf-display">{headline}</div>
+          <div className="jf-body" style={{ marginTop: 6, fontVariantNumeric: "tabular-nums" }}>
+            {subtitle}
+          </div>
+          {online && snapshot.status === "DEGRADED" && snapshot.lastError && (
+            <div
+              style={{
+                display: "flex",
+                alignItems: "flex-start",
+                gap: 6,
+                marginTop: 6,
+              }}
+            >
+              <AlertCircle size={13} color="var(--jf-amber-gold)" style={{ flexShrink: 0, marginTop: 2 }} />
+              <span className="jf-caption" style={{ color: "var(--jf-secondary)" }}>
+                上次连接未完成：{snapshot.lastError}
+              </span>
+            </div>
+          )}
         </div>
+        {online && (
+          <div style={{ width: 176, flexShrink: 0 }}>
+            {snapshot.status === "VPN_READY" || snapshot.status === "RECONNECTING" ? (
+              <WellPillButton
+                title="断开公司 VPN"
+                destructive
+                disabled={isBusy}
+                height={44}
+                onClick={onDisconnect}
+              />
+            ) : (
+              <PrimaryPillButton
+                title={snapshot.status === "CONNECTING" ? "连接中…" : "连接公司 VPN"}
+                icon={<Lock size={15} />}
+                loading={snapshot.status === "CONNECTING" || isBusy}
+                height={44}
+                onClick={onConnect}
+              />
+            )}
+          </div>
+        )}
       </div>
 
       {/* Onboarding banner when service offline */}
@@ -406,22 +474,9 @@ export function OverviewView({
         <FacetTile
           family="teal"
           title="VPN 隧道"
-          subtitle={
-            snapshot.status === "VPN_READY"
-              ? snapshot.tunnelIp ?? "已连接"
-              : online
-                ? "点击连接"
-                : "离线"
-          }
-          badge={isVpn ? "VPN" : "本地"}
-          onClick={() => {
-            if (!online || isBusy) return;
-            if (snapshot.status === "VPN_READY" || snapshot.status === "RECONNECTING") {
-              onDisconnect();
-            } else if (snapshot.status !== "CONNECTING") {
-              onConnect();
-            }
-          }}
+          subtitle={vpnTileSubtitle}
+          badge={vpnTileBadge}
+          onClick={() => onOpenTab("logs")}
         />
         <FacetTile
           family="violet"
@@ -447,19 +502,6 @@ export function OverviewView({
           onClick={() => onOpenTab("routes")}
         />
       </div>
-
-      {/* Primary Action Pill */}
-      {online &&
-        (snapshot.status === "VPN_READY" || snapshot.status === "RECONNECTING" ? (
-          <WellPillButton title="断开公司 VPN" destructive disabled={isBusy} onClick={onDisconnect} />
-        ) : (
-          <PrimaryPillButton
-            title={snapshot.status === "CONNECTING" ? "连接中…" : "连接公司 VPN"}
-            icon={<Lock size={15} />}
-            loading={snapshot.status === "CONNECTING" || isBusy}
-            onClick={onConnect}
-          />
-        ))}
 
       {/* Credentials & .ovpn plate */}
       <JewelPlate>

@@ -430,7 +430,8 @@ impl TunnelAdapter for OpenVpnCliAdapter {
             drop(probe);
 
             let mut rnd = [0u8; 16];
-            getrandom::getrandom(&mut rnd).context("generate management password")?;
+            getrandom::getrandom(&mut rnd)
+                .map_err(|e| anyhow::anyhow!("generate management password: {e}"))?;
             let pass: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
             let pass_path = self.runtime_dir.join("ovpn-mgmt.pass");
             fs::write(&pass_path, format!("{pass}\n"))?;

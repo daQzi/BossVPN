@@ -19,8 +19,8 @@ struct MenuBarView: View {
                     .foregroundStyle(JF.Palette.secondary)
             }
 
-            // Compact status card (Amber when offline or degraded, Teal otherwise)
-            let isAlert = !store.isConnectedToDaemon || store.snapshot.status == .degraded
+            // Compact status card (Amber only when offline or local proxy is down, Teal otherwise)
+            let isAlert = !store.isConnectedToDaemon || (store.snapshot.status == .degraded && !store.snapshot.proxyHttpListening)
             let cardFamily: JF.JewelFamily = isAlert ? .amber : .teal
             ZStack(alignment: .leading) {
                 RoundedRectangle(cornerRadius: JF.Radius.chip, style: .continuous)

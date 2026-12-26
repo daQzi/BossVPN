@@ -25,15 +25,43 @@ struct OverviewView: View {
 
     private var headlineText: String {
         if !store.isConnectedToDaemon {
-            return "BossVPN 尚未就绪"
+            return "服务未启动"
         }
         switch store.snapshot.status {
-        case .vpnReady: return "公司隧道已连接"
-        case .localReady: return "当前处于本地直连"
-        case .connecting: return "正在建立安全隧道"
-        case .reconnecting: return "正在重新连接隧道"
-        case .disconnecting: return "正在切回本地线路"
-        case .degraded: return "连接状态异常"
+        case .vpnReady: return "已连接公司 VPN"
+        case .localReady: return "未连接"
+        case .connecting: return "正在连接 VPN…"
+        case .reconnecting: return "正在重连 VPN…"
+        case .disconnecting: return "正在断开 VPN…"
+        case .degraded: return store.snapshot.proxyHttpListening ? "未连接" : "本地代理未就绪"
+        }
+    }
+
+    private var vpnTileSubtitle: String {
+        if !store.isConnectedToDaemon {
+            return "服务未启动"
+        }
+        switch store.snapshot.status {
+        case .vpnReady:
+            return "\(store.snapshot.tunnelIp ?? "已连接") · 查看日志"
+        case .connecting, .reconnecting:
+            return "正在连接 · 查看日志"
+        case .disconnecting:
+            return "正在断开 · 查看日志"
+        case .localReady, .degraded:
+            return "未连接 · 查看日志"
+        }
+    }
+
+    private var vpnTileBadge: String {
+        if !store.isConnectedToDaemon {
+            return "离线"
+        }
+        switch store.snapshot.status {
+        case .vpnReady: return "已连接"
+        case .connecting, .reconnecting: return "连接中"
+        case .disconnecting: return "断开中"
+        case .localReady, .degraded: return "未连接"
         }
     }
 
@@ -79,16 +107,57 @@ struct OverviewView: View {
                     .buttonStyle(.plain)
                 }
 
-                // Editorial serif Display headline
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(headlineText)
-                        .font(JF.Typography.display)
-                        .foregroundStyle(JF.Palette.ink)
-                        .lineLimit(2)
-                    Text(subtitleText)
-                        .font(JF.Typography.body)
-                        .foregroundStyle(JF.Palette.secondary)
-                        .monospacedDigit()
+                // Editorial serif Display headline + sole explicit VPN toggle capsule
+                HStack(alignment: .center, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(headlineText)
+                            .font(JF.Typography.display)
+                            .foregroundStyle(JF.Palette.ink)
+                            .lineLimit(2)
+                        Text(subtitleText)
+                            .font(JF.Typography.body)
+                            .foregroundStyle(JF.Palette.secondary)
+                            .monospacedDigit()
+                        if store.isConnectedToDaemon,
+                           store.snapshot.status == .degraded,
+                           let err = store.snapshot.lastError,
+                           !err.isEmpty {
+                            HStack(alignment: .top, spacing: 6) {
+                                Image(systemName: "exclamationmark.circle")
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(JF.Palette.amberGold)
+                                Text("上次连接未完成：\(err)")
+                                    .font(JF.Typography.caption)
+                                    .foregroundStyle(JF.Palette.secondary)
+                                    .lineLimit(2)
+                            }
+                            .padding(.top, 2)
+                        }
+                    }
+                    Spacer(minLength: 12)
+                    if store.isConnectedToDaemon {
+                        if store.snapshot.status == .vpnReady || store.snapshot.status == .reconnecting {
+                            WellPillButton(
+                                title: "断开公司 VPN",
+                                isDestructive: true,
+                                disabled: store.isBusy,
+                                height: 44
+                            ) {
+                                Task { await store.disconnect() }
+                            }
+                            .frame(width: 176)
+                        } else {
+                            PrimaryPillButton(
+                                title: store.snapshot.status == .connecting ? "连接中…" : "连接公司 VPN",
+                                systemImage: "lock.shield",
+                                isLoading: store.snapshot.status == .connecting || store.isBusy,
+                                height: 44
+                            ) {
+                                Task { await store.connect() }
+                            }
+                            .frame(width: 176)
+                        }
+                    }
                 }
 
                 // Onboarding Amber plate when daemon offline
@@ -254,19 +323,10 @@ struct OverviewView: View {
                     FacetTile(
                         family: .teal,
                         title: "VPN 隧道",
-                        subtitle: store.snapshot.status == .vpnReady
-                            ? (store.snapshot.tunnelIp ?? "已连接")
-                            : (store.isConnectedToDaemon ? "点击连接" : "离线"),
-                        badgeText: store.snapshot.activeRoute == .vpn ? "VPN" : "本地"
+                        subtitle: vpnTileSubtitle,
+                        badgeText: vpnTileBadge
                     ) {
-                        guard store.isConnectedToDaemon && !store.isBusy else { return }
-                        Task {
-                            if store.snapshot.status == .vpnReady || store.snapshot.status == .reconnecting {
-                                await store.disconnect()
-                            } else if store.snapshot.status != .connecting {
-                                await store.connect()
-                            }
-                        }
+                        onOpenTab(.logs)
                     }
 
                     FacetTile(
@@ -292,27 +352,6 @@ struct OverviewView: View {
                         badgeText: store.snapshot.uncoveredTargets.isEmpty ? nil : "\(store.snapshot.uncoveredTargets.count) 项待补"
                     ) {
                         onOpenTab(.vpnRoutes)
-                    }
-                }
-
-                // Primary Action Capsule
-                if store.isConnectedToDaemon {
-                    if store.snapshot.status == .vpnReady || store.snapshot.status == .reconnecting {
-                        WellPillButton(
-                            title: "断开公司 VPN",
-                            isDestructive: true,
-                            disabled: store.isBusy
-                        ) {
-                            Task { await store.disconnect() }
-                        }
-                    } else {
-                        PrimaryPillButton(
-                            title: store.snapshot.status == .connecting ? "连接中…" : "连接公司 VPN",
-                            systemImage: "lock.shield",
-                            isLoading: store.snapshot.status == .connecting || store.isBusy
-                        ) {
-                            Task { await store.connect() }
-                        }
                     }
                 }
 
