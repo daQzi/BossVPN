@@ -8,7 +8,9 @@ DIST_DIR="$ROOT_DIR/dist"
 APP_DIR="$DIST_DIR/BossVPN.app"
 ICON_SCRIPT="$SCRIPT_DIR/generate-icon.swift"
 ICON_FILE="$ROOT_DIR/BossVPNApp/Resources/AppIcon.icns"
-OPENVPN_SRC="${OPENVPN_SRC:-/opt/homebrew/opt/openvpn/sbin/openvpn}"
+ARCH="$(uname -m)"
+BREW_PREFIX="$(brew --prefix 2>/dev/null || ([ "$ARCH" = "arm64" ] && echo /opt/homebrew || echo /usr/local))"
+OPENVPN_SRC="${OPENVPN_SRC:-${BREW_PREFIX}/opt/openvpn/sbin/openvpn}"
 
 echo "==> [1/6] Ensuring AppIcon.icns..."
 if [ ! -f "$ICON_FILE" ] || [ "$ICON_SCRIPT" -nt "$ICON_FILE" ]; then
@@ -48,10 +50,10 @@ LIB_DIR="$APP_DIR/Contents/Resources/lib"
 cp "$OPENVPN_SRC" "$OVPN_DST"
 chmod 755 "$OVPN_DST"
 
-# Collect all transitive /opt/homebrew dylibs recursively
+# Collect all transitive Homebrew dylibs recursively (supports /opt/homebrew on arm64 & /usr/local on x86_64)
 collect_deps() {
     local target="$1"
-    otool -L "$target" | awk '/\/opt\/homebrew\// {print $1}'
+    otool -L "$target" | awk -v pfx="${BREW_PREFIX}/" 'NR>1 && index($1, pfx) == 1 {print $1}'
 }
 
 SEEN_FILE="$(mktemp)"
@@ -94,10 +96,10 @@ for dylib in "$LIB_DIR"/*.dylib; do
     chmod 644 "$dylib"
 done
 
-# Sanity check: zero /opt/homebrew references left
-if otool -L "$OVPN_DST" "$LIB_DIR"/*.dylib | grep -q "/opt/homebrew/"; then
-    echo "ERROR: Relocated OpenVPN still references /opt/homebrew/!" >&2
-    otool -L "$OVPN_DST" "$LIB_DIR"/*.dylib | grep "/opt/homebrew/" >&2
+# Sanity check: zero Homebrew prefix references left
+if otool -L "$OVPN_DST" "$LIB_DIR"/*.dylib | grep -Eq "^[[:space:]]+${BREW_PREFIX}/"; then
+    echo "ERROR: Relocated OpenVPN still references ${BREW_PREFIX}/!" >&2
+    otool -L "$OVPN_DST" "$LIB_DIR"/*.dylib | grep -E "^[[:space:]]+${BREW_PREFIX}/" >&2
     exit 1
 fi
 

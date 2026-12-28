@@ -16,8 +16,17 @@ permissions:
 
 jobs:
   build-macos:
-    runs-on: macos-15
-    timeout-minutes: 30
+    name: Build macOS (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x86_64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -28,6 +37,7 @@ jobs:
       - name: Cache Rust cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
+          key: macos-${{ matrix.arch }}
           workspaces: core -> target
 
       - name: Install OpenVPN (for bundling)
@@ -38,21 +48,26 @@ jobs:
           (cd core && cargo test --workspace)
           (cd bossvpn-macos/BossVPNApp && swift test)
 
-      - name: Build macOS DMG
+      - name: Build macOS DMG (${{ matrix.arch }})
         env:
           VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
           CLEAN_VERSION="${VERSION#v}"
           (cd bossvpn-macos && VERSION="$CLEAN_VERSION" ./scripts/build-dmg.sh)
 
-      - name: Verify macOS app signature
-        run: codesign --verify --deep --strict bossvpn-macos/dist/BossVPN.app
+      - name: Verify macOS app signature & architecture
+        run: |
+          codesign --verify --deep --strict bossvpn-macos/dist/BossVPN.app
+          file bossvpn-macos/dist/BossVPN.app/Contents/MacOS/BossVPN \
+               bossvpn-macos/dist/BossVPN.app/Contents/Resources/bin/bossvpnd \
+               bossvpn-macos/dist/BossVPN.app/Contents/Resources/bin/bossvpn \
+               bossvpn-macos/dist/BossVPN.app/Contents/Resources/bin/openvpn
 
-      - name: Upload macOS DMG artifact
+      - name: Upload macOS DMG artifact (${{ matrix.arch }})
         uses: actions/upload-artifact@v4
         with:
-          name: bossvpn-macos-dmg
-          path: bossvpn-macos/dist/BossVPN-*.dmg
+          name: bossvpn-macos-${{ matrix.arch }}-dmg
+          path: bossvpn-macos/dist/BossVPN-*-${{ matrix.arch }}.dmg
           if-no-files-found: error
 
   build-windows:
@@ -127,7 +142,8 @@ jobs:
           cat > "$NOTES_FILE" <<'EOF'
           ## BossVPN 发布产物
 
-          - **macOS (Apple Silicon)**：`BossVPN-*-arm64.dmg`（自包含 OpenVPN 内核 + SwiftUI 原生客户端 + LaunchDaemon 守护进程）
+          - **macOS (Apple Silicon / M 系列)**：`BossVPN-*-arm64.dmg`（自包含 OpenVPN 内核 + SwiftUI 原生客户端 + LaunchDaemon 守护进程）
+          - **macOS (Intel / x86_64)**：`BossVPN-*-x86_64.dmg`（自包含 OpenVPN 内核 + SwiftUI 原生客户端 + LaunchDaemon 守护进程）
           - **Windows (x64)**：`BossVPN_*_x64-setup.exe`（Tauri v2 + React 客户端 + Windows Service + WinTUN OpenVPN）
           - **校验文件**：`SHA256SUMS.txt`
 

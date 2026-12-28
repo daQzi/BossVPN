@@ -7,6 +7,10 @@ DIST_DIR="$ROOT_DIR/dist"
 APP_DIR="$DIST_DIR/BossVPN.app"
 VERSION="${VERSION:-0.2.3}"
 ARCH="$(uname -m)"
+ARCH_LABEL="Apple Silicon (arm64)"
+if [ "$ARCH" = "x86_64" ]; then
+    ARCH_LABEL="Intel (x86_64)"
+fi
 DMG_PATH="$DIST_DIR/BossVPN-${VERSION}-${ARCH}.dmg"
 
 "$SCRIPT_DIR/build-app.sh"
@@ -18,10 +22,13 @@ echo "==> Staging DMG contents..."
 cp -R "$APP_DIR" "$STAGE_DIR/BossVPN.app"
 ln -s /Applications "$STAGE_DIR/Applications"
 
-cat > "$STAGE_DIR/同事安装与配置指南.txt" <<'GUIDE'
+{
+cat <<HEADER
 ====================================================
-BossVPN — 安装与配置指南 (macOS Apple Silicon)
+BossVPN — 安装与配置指南 (macOS ${ARCH_LABEL})
 ====================================================
+HEADER
+cat <<'GUIDE'
 
 无需安装 Homebrew、OpenVPN Connect、Caddy 或 SwiftBar！
 
@@ -67,6 +74,7 @@ BossVPN — 安装与配置指南 (macOS Apple Silicon)
     sudo /usr/local/bin/bossvpn uninstall-daemon
     rm -rf /Applications/BossVPN.app
 GUIDE
+} > "$STAGE_DIR/同事安装与配置指南.txt"
 
 echo "==> Creating compressed DMG: $DMG_PATH"
 rm -f "$DMG_PATH"
