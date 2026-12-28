@@ -9,7 +9,31 @@ extension Notification.Name {
 @MainActor
 final class BossVPNAppDelegate: NSObject, NSApplicationDelegate {
     weak var store: AppStore?
+    private var openMainWindowAction: (@MainActor () -> Void)?
+    private var statusBarController: StatusBarController?
     private var isTerminating = false
+
+    func configure(store: AppStore, openMainWindow: @escaping @MainActor () -> Void) {
+        self.store = store
+        self.openMainWindowAction = openMainWindow
+        if statusBarController == nil {
+            statusBarController = StatusBarController(store: store) { [weak self] in
+                self?.openMainWindow()
+            }
+        }
+    }
+
+    func openMainWindow() {
+        statusBarController?.closePopover()
+        openMainWindowAction?()
+        NSApp.activate(ignoringOtherApps: true)
+        for window in NSApp.windows where window.title == "BossVPN" && !(window is NSPanel) {
+            if window.isMiniaturized {
+                window.deminiaturize(nil)
+            }
+            window.makeKeyAndOrderFront(nil)
+        }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -64,10 +88,7 @@ final class BossVPNAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag {
-            NotificationCenter.default.post(name: .bossVPNOpenMainWindow, object: nil)
-        }
-        NSApp.activate(ignoringOtherApps: true)
+        openMainWindow()
         return true
     }
 }
@@ -80,39 +101,26 @@ struct BossVPNApp: App {
     var body: some Scene {
         // Primary launch scene: opening BossVPN always shows the management panel first.
         Window("BossVPN", id: "main") {
-            MainWindowView(store: store)
+            MainWindowRootView(store: store, appDelegate: appDelegate)
                 .frame(minWidth: 900, minHeight: 680)
                 .preferredColorScheme(.dark)
-                .onAppear {
-                    appDelegate.store = store
-                }
         }
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentMinSize)
-
-        // Persistent status-bar quick action popover (stays alive when the main window closes).
-        MenuBarExtra {
-            MenuBarView(store: store)
-                .preferredColorScheme(.dark)
-        } label: {
-            MenuBarLabelView(store: store)
-        }
-        .menuBarExtraStyle(.window)
     }
 }
 
-private struct MenuBarLabelView: View {
+private struct MainWindowRootView: View {
     @Bindable var store: AppStore
+    let appDelegate: BossVPNAppDelegate
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        HStack(spacing: 4) {
-            Image(systemName: store.menuBarIconName)
-            Text(store.isConnectedToDaemon ? (store.snapshot.activeRoute == .vpn ? "VPN" : "本地") : "离线")
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .bossVPNOpenMainWindow)) { _ in
-            openWindow(id: "main")
-            NSApp.activate(ignoringOtherApps: true)
-        }
+        MainWindowView(store: store)
+            .onAppear {
+                appDelegate.configure(store: store) {
+                    openWindow(id: "main")
+                }
+            }
     }
 }

@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.2.1)"
+        description: "Release tag (e.g. v0.2.2)"
         required: true
-        default: "v0.2.1"
+        default: "v0.2.2"
 
 permissions:
   contents: write
@@ -131,11 +131,9 @@ jobs:
           - **Windows (x64)**：`BossVPN_*_x64-setup.exe`（Tauri v2 + React 客户端 + Windows Service + WinTUN OpenVPN）
           - **校验文件**：`SHA256SUMS.txt`
 
-          ## v0.2.1 修复与改进
-          - 修复 OpenVPN 每 1 小时 TLS soft reset（`reneg-sec=3600`）重协商认证时因一次性消费内存凭据导致的自动断线问题，并增加短时间连续认证失败保护（30 秒内最多 3 次）。
-          - 新增 macOS / Windows 原生系统通知：意外断线、连接失败、重连与恢复时自动提醒，手动断开不打扰。
-          - 彻底退出客户端（`⌘Q` / 菜单栏或托盘「彻底退出」）时自动断开 VPN 并切回本地直连；关闭主窗口仍保留在状态栏 / 托盘。
-          - 主界面默认状态文案改为更温和的「未连接」，并将「VPN 隧道」卡片改为只读日志入口防误触。
+          ## v0.2.2 修复与改进
+          - 修复 macOS 状态栏浮窗点击操作项（如「打开管理面板」、快捷导航、连接/断开 VPN）后不自动收起的问题：改为原生 `NSStatusItem` + `NSPopover` 实现，点击任意操作或窗口外部立即收起，消除状态不同步。
+          - 包含 v0.2.1 的全部修复：修复每 1 小时 TLS soft reset 自动断线、双端意外断线/重连原生系统通知、彻底退出自动断开 VPN、温和「未连接」状态文案及防误触卡片布局。
 
           ## 新增：一键导入 / 导出团队规则
           - 支持导出不含任何账号、密码与 `.ovpn` 证书的 `bossvpn-rules.json`（含公共节点、HTTP/HTTPS 反代服务、Hosts/TCP 域名别名、快捷导航与自定义分流网段）。

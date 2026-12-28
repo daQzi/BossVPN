@@ -4,7 +4,8 @@ import SwiftUI
 
 struct MenuBarView: View {
     @Bindable var store: AppStore
-    @Environment(\.openWindow) private var openWindow
+    var onDismiss: () -> Void
+    var onOpenMainWindow: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -70,7 +71,7 @@ struct MenuBarView: View {
                     }
                     if err.contains("凭据") || err.contains("Keychain") || err.contains("密码") {
                         SelectorChip(title: "去填写账号密码", isSelected: true) {
-                            openMainWindow()
+                            onOpenMainWindow()
                         }
                     }
                 }
@@ -78,7 +79,7 @@ struct MenuBarView: View {
 
             if !store.snapshot.uncoveredTargets.isEmpty {
                 Button {
-                    openMainWindow()
+                    onOpenMainWindow()
                 } label: {
                     HStack(spacing: 10) {
                         Image(systemName: "exclamationmark.triangle")
@@ -109,6 +110,7 @@ struct MenuBarView: View {
                     isLoading: store.isInstallingDaemon,
                     height: 44
                 ) {
+                    onDismiss()
                     Task { await store.installDaemonWithAdminPrompt() }
                 }
             } else if store.snapshot.status == .vpnReady || store.snapshot.status == .reconnecting {
@@ -118,6 +120,7 @@ struct MenuBarView: View {
                     disabled: store.isBusy,
                     height: 44
                 ) {
+                    onDismiss()
                     Task { await store.disconnect() }
                 }
             } else {
@@ -127,10 +130,11 @@ struct MenuBarView: View {
                     isLoading: store.snapshot.status == .connecting || store.isBusy,
                     height: 44
                 ) {
+                    onDismiss()
                     Task {
                         let started = await store.connect()
                         if !started {
-                            openMainWindow()
+                            onOpenMainWindow()
                         }
                     }
                 }
@@ -148,6 +152,7 @@ struct MenuBarView: View {
                         if let url = store.config.resolvedQuickLinkURL(link, mode: store.snapshot.activeRoute) {
                             let fam = JF.JewelFamily(rawValue: link.family) ?? .violet
                             Button {
+                                onDismiss()
                                 NSWorkspace.shared.open(url)
                             } label: {
                                 HStack(spacing: 10) {
@@ -180,7 +185,7 @@ struct MenuBarView: View {
 
             HStack {
                 Button {
-                    openMainWindow()
+                    onOpenMainWindow()
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "slider.horizontal.3")
@@ -194,6 +199,7 @@ struct MenuBarView: View {
                 Spacer()
 
                 Button("彻底退出") {
+                    onDismiss()
                     NSApp.terminate(nil)
                 }
                 .buttonStyle(.plain)
@@ -204,10 +210,5 @@ struct MenuBarView: View {
         .padding(16)
         .frame(width: 320)
         .background(JF.Palette.stage)
-    }
-
-    private func openMainWindow() {
-        openWindow(id: "main")
-        NSApp.activate(ignoringOtherApps: true)
     }
 }

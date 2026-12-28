@@ -1,6 +1,6 @@
 [package]
 name = "bossvpn-windows"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 license = "MIT"
 description = "BossVPN Windows Desktop Client (Tauri v2 + Jewel Facet)"
