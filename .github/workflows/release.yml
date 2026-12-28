@@ -40,8 +40,65 @@ jobs:
           key: macos-${{ matrix.arch }}
           workspaces: core -> target
 
-      - name: Install OpenVPN (for bundling)
+      - name: Install OpenVPN (arm64 Homebrew bottle)
+        if: matrix.arch == 'arm64'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
         run: brew install openvpn
+
+      - name: Build OpenVPN from source (x86_64, Homebrew dropped Intel bottles)
+        if: matrix.arch == 'x86_64'
+        run: |
+          set -euo pipefail
+          OPENSSL_PREFIX=""
+          for cand in /usr/local/opt/openssl@3 /usr/local/opt/openssl@3.0 /usr/local/opt/openssl; do
+            if [ -f "$cand/include/openssl/ssl.h" ]; then
+              OPENSSL_PREFIX="$cand"
+              break
+            fi
+          done
+          if [ -z "$OPENSSL_PREFIX" ]; then
+            OPENSSL_PREFIX="$(brew --prefix openssl@3 2>/dev/null || true)"
+          fi
+          if [ -z "$OPENSSL_PREFIX" ] || [ ! -f "$OPENSSL_PREFIX/include/openssl/ssl.h" ]; then
+            echo "ERROR: Pre-installed OpenSSL headers not found on macos-15-intel" >&2
+            ls -la /usr/local/opt || true
+            exit 1
+          fi
+          echo "Using OpenSSL at: $OPENSSL_PREFIX"
+
+          WORK_DIR="$(mktemp -d)"
+          NCPU="$(sysctl -n hw.ncpu)"
+
+          # Build static liblz4 (~3s) so bundled openvpn supports LZ4 with zero extra dylibs
+          curl -fsSL https://github.com/lz4/lz4/releases/download/v1.12.0/lz4-1.12.0.tar.gz \
+            | tar -xz -C "$WORK_DIR"
+          make -C "$WORK_DIR/lz4-1.12.0/lib" -j"$NCPU" liblz4.a
+
+          # Build OpenVPN 2.6.24 against pre-installed OpenSSL 3 (~25s)
+          curl -fsSL https://github.com/OpenVPN/openvpn/releases/download/v2.6.24/openvpn-2.6.24.tar.gz \
+            | tar -xz -C "$WORK_DIR"
+          cd "$WORK_DIR/openvpn-2.6.24"
+          PKG_CONFIG_PATH="$OPENSSL_PREFIX/lib/pkgconfig" \
+          OPENSSL_CFLAGS="-I$OPENSSL_PREFIX/include" \
+          OPENSSL_LIBS="-L$OPENSSL_PREFIX/lib -lssl -lcrypto" \
+          LZ4_CFLAGS="-I$WORK_DIR/lz4-1.12.0/lib" \
+          LZ4_LIBS="$WORK_DIR/lz4-1.12.0/lib/liblz4.a" \
+          ./configure \
+            --prefix=/tmp/openvpn-x86_64 \
+            --with-crypto-library=openssl \
+            --disable-lzo \
+            --disable-pkcs11 \
+            --disable-plugin-auth-pam \
+            --disable-plugin-down-root \
+            --disable-unit-tests
+          make -j"$NCPU"
+          make install
+
+          file /tmp/openvpn-x86_64/sbin/openvpn
+          otool -L /tmp/openvpn-x86_64/sbin/openvpn
+          echo "OPENVPN_SRC=/tmp/openvpn-x86_64/sbin/openvpn" >> "$GITHUB_ENV"
 
       - name: Run Rust & Swift unit tests
         run: |
