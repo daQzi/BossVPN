@@ -282,7 +282,7 @@ dependencies = [
 
 [[package]]
 name = "bossvpn-core"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "chrono",
  "ipnet",
@@ -296,7 +296,7 @@ dependencies = [
 
 [[package]]
 name = "bossvpn-windows"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "bossvpn-core",

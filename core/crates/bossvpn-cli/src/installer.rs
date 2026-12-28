@@ -47,6 +47,94 @@ fn chown_path(path: &Path, uid: u32, gid: u32) {
 }
 
 #[cfg(unix)]
+fn install_file_atomic(src: &Path, dest: &Path, mode: u32) -> Result<()> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("目标路径缺少父目录: {}", dest.display()))?;
+    fs::create_dir_all(parent)?;
+
+    let file_name = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("binary");
+    let tmp = parent.join(format!(".{file_name}.new.{}", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+
+    fs::copy(src, &tmp).with_context(|| {
+        format!("copy {} -> {}", src.display(), tmp.display())
+    })?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+    let _ = Command::new("/usr/bin/xattr")
+        .args(["-d", "com.apple.quarantine"])
+        .arg(&tmp)
+        .status();
+    chown_path(&tmp, 0, 0);
+
+    // Replace via rename so Apple Silicon always sees a fresh inode & code-signature blob.
+    fs::rename(&tmp, dest).with_context(|| {
+        let _ = fs::remove_file(&tmp);
+        format!("rename {} -> {}", tmp.display(), dest.display())
+    })?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn extract_plist_label(plist_text: &str) -> Option<String> {
+    let key_idx = plist_text.find("<key>Label</key>")?;
+    let after_key = &plist_text[key_idx + "<key>Label</key>".len()..];
+    let start_tag = after_key.find("<string>")?;
+    let rest = &after_key[start_tag + "<string>".len()..];
+    let end_tag = rest.find("</string>")?;
+    let label = rest[..end_tag].trim();
+    if label.is_empty() {
+        None
+    } else {
+        Some(label.to_string())
+    }
+}
+
+#[cfg(unix)]
+fn is_legacy_boss_daemon_plist(file_name: &str, content: &str, current_plist_name: &str) -> bool {
+    if file_name == current_plist_name || !file_name.ends_with(".plist") {
+        return false;
+    }
+    file_name.ends_with(".bossvpn.daemon.plist")
+        || content.contains("/usr/local/libexec/bossvpn/bossvpnd")
+        || content.contains("/usr/local/bin/bossvpnd")
+}
+
+#[cfg(unix)]
+fn bootout_legacy_boss_daemons(current_plist: &str) {
+    let launch_dir = Path::new("/Library/LaunchDaemons");
+    let current_name = Path::new(current_plist)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("com.bossvpn.daemon.plist");
+    let Ok(entries) = fs::read_dir(launch_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if !is_legacy_boss_daemon_plist(name, &content, current_name) {
+            continue;
+        }
+        let label = extract_plist_label(&content)
+            .unwrap_or_else(|| name.trim_end_matches(".plist").to_string());
+        println!("正在清理旧版 LaunchDaemon: {label}");
+        let _ = Command::new("/bin/launchctl")
+            .args(["bootout", &format!("system/{label}")])
+            .status();
+        let _ = fs::remove_file(&path);
+    }
+}
+
+#[cfg(unix)]
 pub fn install_daemon(
     target_user: Option<String>,
     _config_override: Option<PathBuf>,
@@ -106,25 +194,30 @@ pub fn install_daemon(
         let _ = Command::new(&legacy_sys).arg("uninstall").status();
     }
 
+    // Stop existing daemon(s) BEFORE replacing binaries so Apple Silicon never sees a truncated mmap'd inode.
+    let _ = Command::new("/bin/launchctl")
+        .args(["bootout", &format!("system/{DEFAULT_DAEMON_LABEL}")])
+        .status();
+    bootout_legacy_boss_daemons(DEFAULT_DAEMON_PLIST);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+
     let libexec_dir = PathBuf::from(DEFAULT_DAEMON_LIBEXEC_DIR);
     fs::create_dir_all(&libexec_dir)?;
     let daemon_dest = PathBuf::from(DEFAULT_DAEMON_BIN);
-    fs::copy(&daemon_src, &daemon_dest).with_context(|| {
+    install_file_atomic(&daemon_src, &daemon_dest, 0o755).with_context(|| {
         format!(
             "install {} -> {}",
             daemon_src.display(),
             daemon_dest.display()
         )
     })?;
-    fs::set_permissions(&daemon_dest, fs::Permissions::from_mode(0o755))?;
     let _ = fs::remove_file(DEFAULT_LEGACY_DAEMON_BIN);
 
     if let Some(src_bin_dir) = daemon_src.parent() {
         let ovpn_src = src_bin_dir.join("openvpn");
         if ovpn_src.exists() {
             let ovpn_dest = libexec_dir.join("openvpn");
-            fs::copy(&ovpn_src, &ovpn_dest)?;
-            fs::set_permissions(&ovpn_dest, fs::Permissions::from_mode(0o755))?;
+            install_file_atomic(&ovpn_src, &ovpn_dest, 0o755)?;
             println!("已安装内置 OpenVPN 内核: {}", ovpn_dest.display());
 
             if let Some(src_resources) = src_bin_dir.parent() {
@@ -137,8 +230,7 @@ pub fn install_daemon(
                         let path = entry.path();
                         if path.extension().and_then(|s| s.to_str()) == Some("dylib") {
                             let dest = lib_dest_dir.join(entry.file_name());
-                            fs::copy(&path, &dest)?;
-                            fs::set_permissions(&dest, fs::Permissions::from_mode(0o644))?;
+                            install_file_atomic(&path, &dest, 0o644)?;
                         }
                     }
                     println!("已安装内置 OpenVPN 动态库: {}", lib_dest_dir.display());
@@ -154,11 +246,8 @@ pub fn install_daemon(
         };
         if let Some(src_cli) = chosen_cli {
             let cli_dest = PathBuf::from(DEFAULT_CLI_INSTALL_PATH);
-            if let Some(parent) = cli_dest.parent() {
-                if fs::create_dir_all(parent).is_ok() && fs::copy(&src_cli, &cli_dest).is_ok() {
-                    let _ = fs::set_permissions(&cli_dest, fs::Permissions::from_mode(0o755));
-                    let _ = fs::write(DEFAULT_CLI_MARKER_PATH, "installed\n");
-                }
+            if install_file_atomic(&src_cli, &cli_dest, 0o755).is_ok() {
+                let _ = fs::write(DEFAULT_CLI_MARKER_PATH, "installed\n");
             }
         }
     }
@@ -263,6 +352,7 @@ pub fn uninstall_daemon() -> Result<()> {
     let _ = Command::new("/bin/launchctl")
         .args(["bootout", &format!("system/{DEFAULT_DAEMON_LABEL}")])
         .status();
+    bootout_legacy_boss_daemons(DEFAULT_DAEMON_PLIST);
     let _ = fs::remove_file(DEFAULT_DAEMON_PLIST);
     if Path::new(DEFAULT_CLI_MARKER_PATH).exists() {
         let _ = fs::remove_file(DEFAULT_CLI_INSTALL_PATH);
@@ -524,4 +614,63 @@ pub fn uninstall_daemon() -> Result<()> {
     let _ = fs::remove_dir_all(r"C:\Program Files\BossVPN");
     println!("BossVPN Windows 服务已卸载，hosts 与本地根证书已清理。");
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn detects_and_parses_legacy_boss_daemon_plist() {
+        let sample = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.legacy.bossvpn.daemon</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/libexec/bossvpn/bossvpnd</string>
+    </array>
+</dict>
+</plist>"#;
+        assert_eq!(
+            extract_plist_label(sample).as_deref(),
+            Some("com.legacy.bossvpn.daemon")
+        );
+        assert!(is_legacy_boss_daemon_plist(
+            "com.legacy.bossvpn.daemon.plist",
+            sample,
+            "com.bossvpn.daemon.plist"
+        ));
+        assert!(!is_legacy_boss_daemon_plist(
+            "com.bossvpn.daemon.plist",
+            sample,
+            "com.bossvpn.daemon.plist"
+        ));
+        assert!(!is_legacy_boss_daemon_plist(
+            "com.other.service.plist",
+            "<plist><dict><key>Label</key><string>com.other.service</string></dict></plist>",
+            "com.bossvpn.daemon.plist"
+        ));
+    }
+
+    #[test]
+    fn atomic_install_replaces_with_fresh_inode() {
+        let dir = tempfile::tempdir().unwrap();
+        let src1 = dir.path().join("src1");
+        let src2 = dir.path().join("src2");
+        let dest = dir.path().join("bossvpnd");
+        fs::write(&src1, b"v1").unwrap();
+        fs::write(&src2, b"v2").unwrap();
+
+        install_file_atomic(&src1, &dest, 0o755).unwrap();
+        let ino1 = fs::metadata(&dest).unwrap().ino();
+        assert_eq!(fs::read(&dest).unwrap(), b"v1");
+
+        install_file_atomic(&src2, &dest, 0o755).unwrap();
+        let ino2 = fs::metadata(&dest).unwrap().ino();
+        assert_eq!(fs::read(&dest).unwrap(), b"v2");
+        assert_ne!(ino1, ino2, "atomic replace must create a fresh inode");
+    }
 }

@@ -14,11 +14,11 @@
 | OpenVPN 驱动 | 自包含 OpenVPN 2.7 + utun | OpenVPN (`windows-driver wintun`) + 本地 TCP 127.0.0.1 管理口 |
 | Hosts / 根证书 | `/etc/hosts` + System Keychain | `C:\Windows\System32\drivers\etc\hosts` + `certutil Root` |
 | 用户配置目录 | `~/.config/bossvpn/` | `%APPDATA%\BossVPN\` |
-| 分发安装包 | `BossVPN-0.2.2-arm64.dmg` | NSIS 安装包 (`BossVPN_0.2.2_x64-setup.exe`) |
+| 分发安装包 | `BossVPN-0.2.3-arm64.dmg` | NSIS 安装包 (`BossVPN_0.2.3_x64-setup.exe`) |
 
 ## 同事使用说明
 
-1. 双击运行 `BossVPN_0.2.2_x64-setup.exe` 完成安装（需要管理员权限）。
+1. 双击运行 `BossVPN_0.2.3_x64-setup.exe` 完成安装（需要管理员权限）。
 2. 首次启动后，若提示守护服务未安装，点击界面中的 **「安装 / 重装服务」** 并确认 UAC 提权弹窗（会自动注册 `BossVPNService`、安装本地 HTTPS 根证书并同步 Hosts）。
 3. 在 **「概览」** 页完成个人配置：
    - **导入 / 粘贴 `.ovpn`**：支持文件选择或直接粘贴公司 OpenVPN 配置；
