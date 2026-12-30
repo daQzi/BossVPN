@@ -264,6 +264,7 @@ impl OpenVpnCliAdapter {
         events: mpsc::Sender<TunnelEvent>,
         mut stop_rx: tokio::sync::oneshot::Receiver<()>,
         session_ref: Arc<Mutex<Option<RunningSession>>>,
+        child_id: Option<u32>,
     ) where
         S: AsyncRead + AsyncWrite + Send + 'static,
     {
@@ -415,12 +416,17 @@ impl OpenVpnCliAdapter {
                 }
             }
 
-            let mut removed = session_ref.lock().await.take();
-            if let Some(ref mut sess) = removed {
-                let _ = tokio::time::timeout(Duration::from_secs(5), sess.child.wait()).await;
-                let _ = sess.child.kill().await;
-                let _ = fs::remove_file(&sess.runtime_ovpn_path);
-                let _ = fs::remove_file(&sess.mgmt_artifact_path);
+            {
+                // Keep a switching client waiting until this process has released its routes.
+                // A delayed reader must never remove a replacement session.
+                let mut guard = session_ref.lock().await;
+                if let Some(sess) = guard.as_mut().filter(|s| s.child.id() == child_id) {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), sess.child.wait()).await;
+                    let _ = sess.child.kill().await;
+                    let _ = fs::remove_file(&sess.runtime_ovpn_path);
+                    let _ = fs::remove_file(&sess.mgmt_artifact_path);
+                    *guard = None;
+                }
             }
             if !auth_failed {
                 let _ = events.send(TunnelEvent::Exited { reason: None }).await;
@@ -544,6 +550,7 @@ impl TunnelAdapter for OpenVpnCliAdapter {
             }
         };
 
+        let child_id = child.id();
         {
             let mut guard = self.session.lock().await;
             *guard = Some(RunningSession {
@@ -554,7 +561,7 @@ impl TunnelAdapter for OpenVpnCliAdapter {
             });
         }
 
-        Self::spawn_mgmt_loop(stream, creds, events, stop_rx, session_ref);
+        Self::spawn_mgmt_loop(stream, creds, events, stop_rx, session_ref, child_id);
         Ok(())
     }
 
@@ -745,6 +752,7 @@ mod tests {
             ev_tx,
             stop_rx,
             session_ref,
+            None,
         );
 
         assert_eq!(read_mgmt_line(&mut reader).await, "state on");
@@ -809,6 +817,7 @@ mod tests {
             ev_tx,
             stop_rx,
             session_ref,
+            None,
         );
 
         assert_eq!(read_mgmt_line(&mut reader).await, "state on");

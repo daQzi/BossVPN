@@ -125,6 +125,25 @@ import Testing
     }
 }
 
+@Test func connectionModeTracksDaemonAcrossUpgradeAndDisconnect() throws {
+    var state = RuntimeSnapshot.offline
+    state.status = .vpnReady
+    state.activeRoute = .vpn
+    let oldDaemon = try JSONEncoder().encode(state)
+    let legacy = try JSONDecoder().decode(RuntimeSnapshot.self, from: oldDaemon)
+    #expect(legacy.frpActive == nil)
+    #expect(legacy.runningMode == .openVPN)
+    var fields = try #require(JSONSerialization.jsonObject(with: oldDaemon) as? [String: Any])
+    fields["frpActive"] = true
+    fields["status"] = "DISCONNECTING"
+    fields["activeRoute"] = "local"
+    let data = try JSONSerialization.data(withJSONObject: fields)
+    var updated = try JSONDecoder().decode(RuntimeSnapshot.self, from: data)
+    #expect(updated.runningMode == .frp)
+    updated.status = .localReady
+    #expect(updated.runningMode == nil)
+}
+
 @Test func byteFormatting() {
     #expect(ByteFormatter.formatBytes(512) == "512 B")
     #expect(ByteFormatter.formatBytes(2048) == "2.0 KB")

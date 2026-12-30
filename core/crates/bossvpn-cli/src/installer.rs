@@ -78,6 +78,57 @@ fn install_file_atomic(src: &Path, dest: &Path, mode: u32) -> Result<()> {
     Ok(())
 }
 
+/// Only the explicit, administrator-authorized installer accepts a source path.
+/// The daemon executes a fixed set of files in a root-owned directory.
+#[cfg(target_os = "macos")]
+pub fn install_frp(source: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::ffi::OsStrExt;
+
+    require_root()?;
+    let dest = Path::new(bossvpn_core::FRP_DIR);
+    let parent = dest.parent().unwrap();
+    fs::create_dir_all(parent)?;
+    for path in parent.ancestors() {
+        let meta = path.symlink_metadata()?;
+        anyhow::ensure!(meta.is_dir() && meta.uid() == 0 && meta.mode() & 0o022 == 0,
+            "FRP 系统目录权限异常: {}", path.display());
+    }
+    let stage = parent.join(format!(".frp-install-{}", std::process::id()));
+    fs::create_dir(&stage)?;
+    let result = (|| -> Result<()> {
+        fs::set_permissions(&stage, fs::Permissions::from_mode(0o755))?;
+        for name in ["frp-connect", "frpc", "frp-vpn"] {
+            let src = source.join(name);
+            anyhow::ensure!(src.symlink_metadata().is_ok_and(|m| m.is_file()), "缺少有效的 {name}");
+            let file = stage.join(name);
+            fs::copy(&src, &file)
+                .with_context(|| format!("复制 {name} 失败，请确认可访问组件目录"))?;
+            // macOS clonefile can preserve the source user's ownership even under sudo.
+            std::os::unix::fs::chown(&file, Some(0), Some(0))?;
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o755))?;
+            anyhow::ensure!(file.symlink_metadata()?.uid() == 0, "{name} 所有者异常");
+            let status = Command::new("/usr/bin/codesign")
+                .args(["--verify", "--strict"]).arg(file).status()?;
+            anyhow::ensure!(status.success(), "{name} 签名校验未通过");
+        }
+        if dest.try_exists()? {
+            anyhow::ensure!(dest.symlink_metadata()?.is_dir(), "FRP 安装目录无效");
+            let src = std::ffi::CString::new(stage.as_os_str().as_bytes())?;
+            let dst = std::ffi::CString::new(dest.as_os_str().as_bytes())?;
+            // Swap all three binaries together, leaving the old version in the staging directory.
+            if unsafe { libc::renamex_np(src.as_ptr(), dst.as_ptr(), libc::RENAME_SWAP) } != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        } else {
+            fs::rename(&stage, dest)?;
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(stage);
+    result
+}
+
 #[cfg(unix)]
 fn extract_plist_label(plist_text: &str) -> Option<String> {
     let key_idx = plist_text.find("<key>Label</key>")?;
@@ -359,6 +410,8 @@ pub fn uninstall_daemon() -> Result<()> {
     }
     let _ = fs::remove_file(DEFAULT_LEGACY_DAEMON_BIN);
     let _ = fs::remove_dir_all(DEFAULT_DAEMON_LIBEXEC_DIR);
+    #[cfg(target_os = "macos")]
+    let _ = fs::remove_dir_all(bossvpn_core::FRP_DIR);
     let _ = fs::remove_dir_all(DEFAULT_RUNTIME_DIR);
 
     let ca_cert = Path::new(DEFAULT_CA_DIR).join("root.crt");

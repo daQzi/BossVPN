@@ -29,6 +29,8 @@ const MAX_LOG_ENTRIES: usize = 1000;
 struct InnerState {
     config: AppConfig,
     status: DaemonStatus,
+    frp_active: bool,
+    generation: u64,
     active_route: RouteMode,
     active_profile_id: Option<String>,
     tunnel_ip: Option<String>,
@@ -53,6 +55,9 @@ pub struct DaemonStateMachine {
     pub ca: Option<Arc<LocalCaManager>>,
     pub tunnel: Arc<dyn TunnelAdapter>,
     inner: Mutex<InnerState>,
+    lifecycle: Mutex<()>,
+    #[cfg(target_os = "macos")]
+    frp: crate::tunnel::frp::FrpAdapter,
     events_tx: broadcast::Sender<DaemonEvent>,
 }
 
@@ -115,7 +120,12 @@ impl DaemonStateMachine {
             hosts,
             ca,
             tunnel,
+            lifecycle: Mutex::new(()),
+            #[cfg(target_os = "macos")]
+            frp: Default::default(),
             inner: Mutex::new(InnerState {
+                frp_active: false,
+                generation: 0,
                 config,
                 status: DaemonStatus::LocalReady,
                 active_route: RouteMode::Local,
@@ -146,12 +156,17 @@ impl DaemonStateMachine {
     }
 
     fn build_snapshot(&self, st: &InnerState) -> RuntimeSnapshot {
-        let eff = effective_vpn_routes(&st.config, &st.ovpn_routes);
-        let uncovered = analyze_route_coverage(&st.config, &st.ovpn_routes);
+        let (eff, uncovered) = if st.frp_active {
+            (Vec::new(), Vec::new()) // FRP owns its routes, independent of the .ovpn file.
+        } else {
+            (effective_vpn_routes(&st.config, &st.ovpn_routes),
+             analyze_route_coverage(&st.config, &st.ovpn_routes))
+        };
         RuntimeSnapshot {
             status: st.status,
+            frp_active: cfg!(target_os = "macos").then_some(st.frp_active),
             active_route: st.active_route,
-            active_profile_id: st.active_profile_id.clone(),
+            active_profile_id: if st.frp_active { None } else { st.active_profile_id.clone() },
             tunnel_ip: st.tunnel_ip.clone(),
             utun_interface: st.utun_interface.clone(),
             connected_since_epoch: st.connected_since_epoch,
@@ -188,6 +203,9 @@ impl DaemonStateMachine {
 
     pub async fn flclash_rules(&self) -> String {
         let st = self.inner.lock().await;
+        if st.frp_active {
+            return String::new();
+        }
         bossvpn_core::generate_flclash_rules(&st.config, &st.ovpn_routes)
     }
 
@@ -224,8 +242,10 @@ impl DaemonStateMachine {
         username: Option<String>,
         password: Option<SecretString>,
     ) -> Result<RuntimeSnapshot> {
-        let (profile, ovpn_source, connect_timeout) = {
+        let _transition = self.lifecycle.lock().await;
+        let (profile, ovpn_source) = {
             let mut st = self.inner.lock().await;
+            anyhow::ensure!(!st.frp_active && st.status != DaemonStatus::Disconnecting, "请先断开当前 VPN");
             if matches!(
                 st.status,
                 DaemonStatus::Connecting | DaemonStatus::VpnReady | DaemonStatus::Reconnecting
@@ -252,11 +272,7 @@ impl DaemonStateMachine {
 
             st.ovpn_routes = parse_ovpn_summary(&source).parsed_routes();
             st.active_profile_id = Some(profile.id.clone());
-            st.status = DaemonStatus::Connecting;
-            st.last_error = None;
-            let snap = self.build_snapshot(&st);
-            let _ = self.events_tx.send(DaemonEvent::StateChanged(snap));
-            (profile, source, st.config.vpn.connect_timeout_seconds)
+            (profile, source)
         };
 
         let creds = match (username.filter(|u| !u.is_empty()).or_else(|| {
@@ -280,10 +296,52 @@ impl DaemonStateMachine {
         )
         .await;
 
+        self.start_session(false, |tx| self.tunnel.start(&profile, &ovpn_source, creds, tx)).await
+    }
+
+    #[cfg(target_os = "macos")]
+    pub async fn connect_frp(self: &Arc<Self>, insecure: bool) -> Result<RuntimeSnapshot> {
+        let _transition = self.lifecycle.lock().await;
+        let status = self.inner.lock().await.status;
+        anyhow::ensure!(
+            matches!(status, DaemonStatus::LocalReady | DaemonStatus::Degraded)
+                && !self.tunnel.is_running().await && !self.frp.is_running().await,
+            "请先断开当前 VPN，等待路由还原"
+        );
+        self.push_log(LogSource::Daemon, LogLevel::Info, "正在启动 FRP VPN").await;
+        self.start_session(true, |tx| self.frp.start(&self.config_path, insecure, tx)).await
+    }
+
+    async fn stop_session(&self, timeout: u64) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        if self.inner.lock().await.frp_active {
+            return self.frp.stop(timeout).await;
+        }
+        self.tunnel.stop(timeout).await
+    }
+
+    async fn start_session<F>(
+        self: &Arc<Self>,
+        frp: bool,
+        start: impl FnOnce(mpsc::Sender<TunnelEvent>) -> F,
+    ) -> Result<RuntimeSnapshot>
+    where
+        F: std::future::Future<Output = Result<()>>,
+    {
+        let (connect_timeout, generation) = {
+            let mut st = self.inner.lock().await;
+            st.generation += 1;
+            st.frp_active = frp;
+            st.status = DaemonStatus::Connecting;
+            st.last_error = None;
+            let _ = self.events_tx.send(DaemonEvent::StateChanged(self.build_snapshot(&st)));
+            (st.config.vpn.connect_timeout_seconds, st.generation)
+        };
         let (tx, mut rx) = mpsc::channel::<TunnelEvent>(128);
-        if let Err(e) = self.tunnel.start(&profile, &ovpn_source, creds, tx).await {
+        if let Err(e) = start(tx).await {
             let mut st = self.inner.lock().await;
             st.status = DaemonStatus::Degraded;
+            st.frp_active = false;
             st.last_error = Some(e.to_string());
             self.apply_route_mode_locked(&mut st, RouteMode::Local);
             let snap = self.build_snapshot(&st);
@@ -300,8 +358,18 @@ impl DaemonStateMachine {
             loop {
                 tokio::select! {
                     _ = &mut connect_deadline, if !reached_connected => {
-                        let _ = sm.tunnel.stop(10).await;
+                        let _transition = sm.lifecycle.lock().await;
+                        if sm.inner.lock().await.generation != generation { break; }
+                        if let Err(e) = sm.stop_session(10).await {
+                            let mut st = sm.inner.lock().await;
+                            st.status = DaemonStatus::Disconnecting;
+                            st.last_error = Some(e.to_string());
+                            let _ = sm.events_tx.send(DaemonEvent::StateChanged(sm.build_snapshot(&st)));
+                            reached_connected = true;
+                            continue;
+                        }
                         let mut st = sm.inner.lock().await;
+                        st.frp_active = false;
                         st.status = DaemonStatus::Degraded;
                         st.last_error = Some(format!("VPN 在 {connect_timeout} 秒内未完成连接，已回退本地线路"));
                         sm.apply_route_mode_locked(&mut st, RouteMode::Local);
@@ -316,6 +384,9 @@ impl DaemonStateMachine {
                         let Some(ev) = maybe_ev else {
                             break;
                         };
+                        // Old readers can finish after a switch. Never apply their routes to a new session.
+                        let _transition = sm.lifecycle.lock().await;
+                        if sm.inner.lock().await.generation != generation { break; }
                         match ev {
                             TunnelEvent::Connecting { detail } => {
                                 sm.push_log(LogSource::Openvpn, LogLevel::Info, detail).await;
@@ -323,7 +394,8 @@ impl DaemonStateMachine {
                             TunnelEvent::Connected { tunnel_ip, utun } => {
                                 reached_connected = true;
                                 let mut st = sm.inner.lock().await;
-                                st.tunnel_ip = Some(tunnel_ip.clone());
+                                if st.status == DaemonStatus::Disconnecting { continue; }
+                                st.tunnel_ip = (!frp).then(|| tunnel_ip.clone());
                                 st.utun_interface = utun.clone();
                                 st.connected_since_epoch = Some(now_epoch());
                                 st.status = DaemonStatus::VpnReady;
@@ -338,7 +410,9 @@ impl DaemonStateMachine {
                                 sm.push_log(
                                     LogSource::Daemon,
                                     LogLevel::Info,
-                                    format!("VPN connected: IP={tunnel_ip} iface={}", utun.unwrap_or_else(|| "unknown".into())),
+                                    if frp { "FRP VPN 已就绪".into() } else {
+                                        format!("VPN connected: IP={tunnel_ip} iface={}", utun.unwrap_or_else(|| "unknown".into()))
+                                    },
                                 ).await;
                             }
                             TunnelEvent::Reconnecting { detail } => {
@@ -393,6 +467,7 @@ impl DaemonStateMachine {
                             }
                             TunnelEvent::Exited { reason } => {
                                 let mut st = sm.inner.lock().await;
+                                st.frp_active = false;
                                 let was_disconnecting = st.status == DaemonStatus::Disconnecting;
                                 st.tunnel_ip = None;
                                 st.utun_interface = None;
@@ -410,7 +485,8 @@ impl DaemonStateMachine {
                                 let _ = sm.events_tx.send(DaemonEvent::StateChanged(snap));
                                 drop(st);
                                 if let Some(r) = reason {
-                                    sm.push_log(LogSource::Openvpn, LogLevel::Error, format!("Exited: {r}")).await;
+                                    let source = if frp { LogSource::Daemon } else { LogSource::Openvpn };
+                                    sm.push_log(source, LogLevel::Error, format!("Exited: {r}")).await;
                                 } else {
                                     sm.push_log(LogSource::Daemon, LogLevel::Info, "Tunnel exited cleanly, route=local").await;
                                 }
@@ -426,20 +502,23 @@ impl DaemonStateMachine {
     }
 
     pub async fn disconnect(&self) -> Result<RuntimeSnapshot> {
+        let _transition = self.lifecycle.lock().await;
         let timeout = {
             let mut st = self.inner.lock().await;
             st.status = DaemonStatus::Disconnecting;
-            // Safe order: switch proxy/tcp/hosts back to local BEFORE tearing down OpenVPN
+            // Stop sending new connections to the tunnel before tearing it down.
             self.apply_route_mode_locked(&mut st, RouteMode::Local);
             let snap = self.build_snapshot(&st);
             let _ = self.events_tx.send(DaemonEvent::StateChanged(snap));
             st.config.vpn.disconnect_timeout_seconds
         };
 
-        self.tunnel.stop(timeout).await?;
+        self.stop_session(timeout).await?;
 
         let snap = {
             let mut st = self.inner.lock().await;
+            st.generation += 1;
+            st.frp_active = false;
             st.status = DaemonStatus::LocalReady;
             st.tunnel_ip = None;
             st.utun_interface = None;
@@ -488,7 +567,7 @@ impl DaemonStateMachine {
                 st.status = DaemonStatus::LocalReady;
                 st.last_error = None;
             }
-            let utun_opt = if st.status == DaemonStatus::VpnReady {
+            let utun_opt = if !st.frp_active && st.status == DaemonStatus::VpnReady {
                 st.utun_interface.clone()
             } else {
                 None
@@ -623,7 +702,7 @@ impl DaemonStateMachine {
 
     pub async fn doctor(&self) -> DoctorReport {
         let st = self.inner.lock().await;
-        run_doctor(
+        let mut report = run_doctor(
             &st.config,
             &st.ovpn_routes,
             self.proxy.http_listening(),
@@ -631,11 +710,73 @@ impl DaemonStateMachine {
             &self.hosts,
             st.active_route,
             self.ca.as_deref(),
-        )
+        );
+        if st.frp_active {
+            report.checks.retain(|check| !matches!(check.id.as_str(), "route-coverage" | "openvpn-bin"));
+        }
+        report
     }
 
     pub async fn shutdown(&self) {
-        let _ = self.tunnel.stop(5).await;
+        let _ = self.disconnect().await;
         self.tcp_forward.shutdown();
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use crate::tunnel::openvpn_cli::OpenVpnCliAdapter;
+    use tokio::process::Command;
+    use tokio::time::{timeout, Duration};
+
+    #[tokio::test]
+    async fn exclusive_tunnels_wait_for_frp_cleanup_and_ignore_late_events() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = AppConfig::company_default_template();
+        config.active_profile_mut().unwrap().custom_routes.push(VpnRouteEntry {
+            cidr: "10.22.0.0/16".into(), note: String::new(), enabled: true,
+        });
+        let sm = DaemonStateMachine::initialize(
+            dir.path().join("config.json"), config, Arc::new(ProxyEngine::new(None).unwrap()),
+            Arc::new(TcpForwardManager::new(false)),
+            HostsManager { enabled: false, ..HostsManager::system_default() }, None,
+            Arc::new(OpenVpnCliAdapter::new(dir.path().to_owned(), false))
+        ).await.unwrap();
+        let (tx, old_rx) = tokio::sync::oneshot::channel();
+        sm.start_session(false, |events| async {
+            tx.send(events).unwrap();
+            Ok(())
+        }).await.unwrap();
+        let old = old_rx.await.unwrap();
+        assert!(sm.connect_frp(false).await.is_err());
+        sm.disconnect().await.unwrap();
+
+        let mut mock = Command::new("/bin/sh");
+        mock.current_dir(dir.path()).args(["-c",
+            "trap 'touch restored; exit 0' INT; echo '已就绪，内网网段' >&2; while :; do sleep 1; done"]);
+        let mut updates = sm.subscribe();
+        sm.start_session(true, |tx| sm.frp.launch(mock, tx)).await.unwrap();
+        timeout(Duration::from_secs(4), async {
+            loop {
+                if let DaemonEvent::StateChanged(snap) = updates.recv().await.unwrap() {
+                    if snap.status == DaemonStatus::VpnReady {
+                        assert_eq!(snap.frp_active, Some(true));
+                        assert!(snap.effective_vpn_routes.is_empty());
+                        break;
+                    }
+                }
+            }
+        }).await.unwrap();
+        assert!(sm.connect(None, None, None).await.unwrap_err().to_string().contains("断开"));
+        let _ = old.send(TunnelEvent::Exited { reason: Some("old".into()) }).await;
+        old.closed().await;
+        assert_eq!(sm.snapshot().await.active_route, RouteMode::Vpn);
+        let snap = sm.disconnect().await.unwrap();
+        assert!(dir.path().join("restored").exists());
+        assert_eq!(snap.active_route, RouteMode::Local);
+        assert_eq!(snap.frp_active, Some(false));
+        assert_eq!(snap.effective_vpn_routes, ["10.22.0.0/16"]);
     }
 }

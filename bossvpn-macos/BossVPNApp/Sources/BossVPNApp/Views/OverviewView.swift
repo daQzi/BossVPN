@@ -27,8 +27,15 @@ struct OverviewView: View {
         if !store.isConnectedToDaemon {
             return "服务未启动"
         }
+        if store.vpnMode == .frp && store.snapshot.runningMode == nil {
+            if store.snapshot.frpActive == nil { return "等待更新服务" }
+            if !store.frpInstalled { return "等待安装组件" }
+            if !store.hasFrpSession || store.snapshot.lastError?.contains("重新登录") == true {
+                return "登录 FRP"
+            }
+        }
         switch store.snapshot.status {
-        case .vpnReady: return "已连接公司 VPN"
+        case .vpnReady: return "已连接 \(store.vpnMode.rawValue)"
         case .localReady: return "未连接"
         case .connecting: return "正在连接 VPN…"
         case .reconnecting: return "正在重连 VPN…"
@@ -69,6 +76,12 @@ struct OverviewView: View {
         if !store.isConnectedToDaemon {
             return "一键安装系统服务，无需 Homebrew 或 OpenVPN Connect"
         }
+        if store.snapshot.frpActive == true {
+            return store.snapshot.status == .vpnReady ? "系统分流已启用 · 由 FRP 管理路由与 DNS" : "正在等待 FRP 客户端…"
+        }
+        if store.vpnMode == .frp {
+            return "连接后，浏览器、Git 和其他应用按 FRP 分流规则访问公司内网。"
+        }
         if store.snapshot.status == .vpnReady {
             let ip = store.snapshot.tunnelIp ?? "-"
             let iface = store.snapshot.utunInterface ?? "utun"
@@ -92,10 +105,7 @@ struct OverviewView: View {
                             .foregroundStyle(JF.Palette.ink)
                     }
                     Spacer()
-                    Text("Daemon v\(store.snapshot.daemonVersion)")
-                        .font(JF.Typography.meta)
-                        .foregroundStyle(JF.Palette.tertiary)
-                        .monospacedDigit()
+                    VPNModeView(store: store)
                     Button {
                         Task { await store.refreshAll() }
                     } label: {
@@ -120,6 +130,8 @@ struct OverviewView: View {
                             .monospacedDigit()
                         if store.isConnectedToDaemon,
                            store.snapshot.status == .degraded,
+                           (store.vpnMode == .frp) == (store.snapshot.lastError?.contains("FRP") == true),
+                           store.snapshot.lastError?.contains("请先登录 FRP") != true,
                            let err = store.snapshot.lastError,
                            !err.isEmpty {
                             HStack(alignment: .top, spacing: 6) {
@@ -136,9 +148,9 @@ struct OverviewView: View {
                     }
                     Spacer(minLength: 12)
                     if store.isConnectedToDaemon {
-                        if store.snapshot.status == .vpnReady || store.snapshot.status == .reconnecting {
+                        if store.snapshot.runningMode != nil {
                             WellPillButton(
-                                title: "断开公司 VPN",
+                                title: store.snapshot.status == .connecting ? "取消连接" : "断开 \(store.vpnMode.rawValue)",
                                 isDestructive: true,
                                 disabled: store.isBusy,
                                 height: 44
@@ -146,9 +158,9 @@ struct OverviewView: View {
                                 Task { await store.disconnect() }
                             }
                             .frame(width: 176)
-                        } else {
+                        } else if store.vpnMode == .openVPN {
                             PrimaryPillButton(
-                                title: store.snapshot.status == .connecting ? "连接中…" : "连接公司 VPN",
+                                title: "连接 \(store.vpnMode.rawValue)",
                                 systemImage: "lock.shield",
                                 isLoading: store.snapshot.status == .connecting || store.isBusy,
                                 height: 44
@@ -158,6 +170,10 @@ struct OverviewView: View {
                             .frame(width: 176)
                         }
                     }
+                }
+
+                if store.isConnectedToDaemon && store.vpnMode == .frp && store.snapshot.runningMode == nil {
+                    FrpAccountView(store: store)
                 }
 
                 // Onboarding Amber plate when daemon offline
@@ -287,7 +303,7 @@ struct OverviewView: View {
                                 }
                             }
 
-                            if store.config.activeProfile()?.ovpnPath.isEmpty ?? true {
+                            if store.vpnMode == .openVPN && (store.config.activeProfile()?.ovpnPath.isEmpty ?? true) {
                                 RecentChip(
                                     family: .amber,
                                     systemImage: "doc.badge.plus",
@@ -299,7 +315,7 @@ struct OverviewView: View {
                                 }
                             }
 
-                            if !store.snapshot.uncoveredTargets.isEmpty {
+                            if store.vpnMode == .openVPN && !store.snapshot.uncoveredTargets.isEmpty {
                                 RecentChip(
                                     family: .amber,
                                     systemImage: "exclamationmark.triangle",
@@ -348,158 +364,14 @@ struct OverviewView: View {
                     FacetTile(
                         family: .navy,
                         title: "分流网段",
-                        subtitle: "\(store.snapshot.effectiveVpnRoutes.count) 条生效网段",
+                        subtitle: store.vpnMode == .frp ? "由 FRP 管理" : "\(store.snapshot.effectiveVpnRoutes.count) 条生效网段",
                         badgeText: store.snapshot.uncoveredTargets.isEmpty ? nil : "\(store.snapshot.uncoveredTargets.count) 项待补"
                     ) {
                         onOpenTab(.vpnRoutes)
                     }
                 }
 
-                // Credentials & .ovpn configuration plate
-                JewelPlate {
-                    VStack(alignment: .leading, spacing: 16) {
-                        JewelSectionHeader(
-                            family: .teal,
-                            title: "配置文件与账号密码",
-                            countText: hasStoredPassword ? "已存入 Keychain" : "未存密码"
-                        )
-
-                        HStack(spacing: 10) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(store.config.activeProfile()?.name ?? "公司内网 (OpenVPN)")
-                                    .font(JF.Typography.rowTitle)
-                                    .foregroundStyle(JF.Palette.ink)
-                                if let path = store.config.activeProfile()?.ovpnPath, !path.isEmpty {
-                                    Text(path)
-                                        .font(JF.Typography.mono)
-                                        .foregroundStyle(JF.Palette.tertiary)
-                                        .lineLimit(1)
-                                        .textSelection(.enabled)
-                                } else {
-                                    Text("尚未导入包含 <ca>、<cert>、<key>、<tls-crypt> 标签块的 .ovpn 文件")
-                                        .font(JF.Typography.caption)
-                                        .foregroundStyle(JF.Palette.amberGold)
-                                }
-                            }
-                            Spacer()
-                            SelectorChip(
-                                title: "导入规则",
-                                systemImage: "square.and.arrow.down",
-                                disabled: !store.isConnectedToDaemon
-                            ) {
-                                showingRulesImportSheet = true
-                            }
-                            SelectorChip(
-                                title: "粘贴 .ovpn",
-                                systemImage: "doc.on.clipboard",
-                                disabled: !store.isConnectedToDaemon
-                            ) {
-                                showingPasteSheet = true
-                            }
-                            SelectorChip(
-                                title: "导入文件",
-                                systemImage: "doc.badge.plus",
-                                isSelected: store.config.activeProfile()?.ovpnPath.isEmpty ?? true,
-                                disabled: !store.isConnectedToDaemon
-                            ) {
-                                showingImporter = true
-                            }
-                        }
-
-                        Rectangle()
-                            .fill(JF.Palette.hairline)
-                            .frame(height: 1)
-
-                        HStack(spacing: 14) {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text("用户名")
-                                    .font(JF.Typography.caption)
-                                    .foregroundStyle(JF.Palette.secondary)
-                                JewelTextField(placeholder: "公司 VPN 用户名", text: $username)
-                            }
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text("密码（Keychain 安全托管）")
-                                    .font(JF.Typography.caption)
-                                    .foregroundStyle(JF.Palette.secondary)
-                                JewelSecureField(
-                                    placeholder: hasStoredPassword ? "留空保持已存密码不变" : "输入公司 VPN 密码",
-                                    text: $password
-                                )
-                            }
-                        }
-
-                        HStack {
-                            Text("密码仅存本机 Keychain，连接时内存传递，不落盘。")
-                                .font(JF.Typography.caption)
-                                .foregroundStyle(JF.Palette.tertiary)
-                            Spacer()
-                            SelectorChip(
-                                title: "保存账号密码",
-                                isSelected: true,
-                                disabled: !store.isConnectedToDaemon
-                            ) {
-                                saveCredentialsAndProfile()
-                            }
-                        }
-                    }
-                }
-
-                // Remote override & timeout plate
-                JewelPlate {
-                    VStack(alignment: .leading, spacing: 14) {
-                        JewelSectionHeader(
-                            family: .navy,
-                            title: "服务端入口覆盖与超时"
-                        )
-
-                        Toggle(isOn: $overrideEnabled) {
-                            Text("覆盖 .ovpn 中的 remote 公网地址与端口")
-                                .font(JF.Typography.body)
-                                .foregroundStyle(JF.Palette.ink)
-                        }
-                        .toggleStyle(.switch)
-
-                        if overrideEnabled {
-                            HStack(spacing: 10) {
-                                JewelTextField(placeholder: "IP 或域名 (例如 203.0.113.10)", text: $overrideHost, monospaced: true)
-                                JewelTextField(placeholder: "端口", text: $overridePort, monospaced: true)
-                                    .frame(width: 96)
-                                HStack(spacing: 6) {
-                                    SelectorChip(title: "UDP", isSelected: overrideProto == "udp") {
-                                        overrideProto = "udp"
-                                    }
-                                    SelectorChip(title: "TCP", isSelected: overrideProto == "tcp") {
-                                        overrideProto = "tcp"
-                                    }
-                                }
-                            }
-                        }
-
-                        HStack(spacing: 14) {
-                            HStack(spacing: 8) {
-                                Text("连接超时(秒)")
-                                    .font(JF.Typography.caption)
-                                    .foregroundStyle(JF.Palette.secondary)
-                                JewelTextField(placeholder: "30", text: $connectTimeout, monospaced: true)
-                                    .frame(width: 72)
-                            }
-                            HStack(spacing: 8) {
-                                Text("断开超时(秒)")
-                                    .font(JF.Typography.caption)
-                                    .foregroundStyle(JF.Palette.secondary)
-                                JewelTextField(placeholder: "15", text: $disconnectTimeout, monospaced: true)
-                                    .frame(width: 72)
-                            }
-                            Spacer()
-                            SelectorChip(
-                                title: "保存连接设置",
-                                disabled: !store.isConnectedToDaemon
-                            ) {
-                                saveCredentialsAndProfile()
-                            }
-                        }
-                    }
-                }
+                if store.vpnMode == .openVPN { openVPNSettings }
             }
             .padding(.horizontal, JF.Space.margin)
             .padding(.top, 20)
@@ -576,6 +448,155 @@ struct OverviewView: View {
                         username: username.isEmpty ? nil : username
                     )
                     syncFields()
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var openVPNSettings: some View {
+        // Credentials & .ovpn configuration plate
+        JewelPlate {
+            VStack(alignment: .leading, spacing: 16) {
+                JewelSectionHeader(
+                    family: .teal,
+                    title: "配置文件与账号密码",
+                    countText: hasStoredPassword ? "已存入 Keychain" : "未存密码"
+                )
+
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(store.config.activeProfile()?.name ?? "公司内网 (OpenVPN)")
+                            .font(JF.Typography.rowTitle)
+                            .foregroundStyle(JF.Palette.ink)
+                        if let path = store.config.activeProfile()?.ovpnPath, !path.isEmpty {
+                            Text(path)
+                                .font(JF.Typography.mono)
+                                .foregroundStyle(JF.Palette.tertiary)
+                                .lineLimit(1)
+                                .textSelection(.enabled)
+                        } else {
+                            Text("尚未导入包含 <ca>、<cert>、<key>、<tls-crypt> 标签块的 .ovpn 文件")
+                                .font(JF.Typography.caption)
+                                .foregroundStyle(JF.Palette.amberGold)
+                        }
+                    }
+                    Spacer()
+                    SelectorChip(
+                        title: "导入规则",
+                        systemImage: "square.and.arrow.down",
+                        disabled: !store.isConnectedToDaemon
+                    ) {
+                        showingRulesImportSheet = true
+                    }
+                    SelectorChip(
+                        title: "粘贴 .ovpn",
+                        systemImage: "doc.on.clipboard",
+                        disabled: !store.isConnectedToDaemon
+                    ) {
+                        showingPasteSheet = true
+                    }
+                    SelectorChip(
+                        title: "导入文件",
+                        systemImage: "doc.badge.plus",
+                        isSelected: store.config.activeProfile()?.ovpnPath.isEmpty ?? true,
+                        disabled: !store.isConnectedToDaemon
+                    ) {
+                        showingImporter = true
+                    }
+                }
+
+                Rectangle()
+                    .fill(JF.Palette.hairline)
+                    .frame(height: 1)
+
+                HStack(spacing: 14) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("用户名")
+                            .font(JF.Typography.caption)
+                            .foregroundStyle(JF.Palette.secondary)
+                        JewelTextField(placeholder: "公司 VPN 用户名", text: $username)
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("密码（Keychain 安全托管）")
+                            .font(JF.Typography.caption)
+                            .foregroundStyle(JF.Palette.secondary)
+                        JewelSecureField(
+                            placeholder: hasStoredPassword ? "留空保持已存密码不变" : "输入公司 VPN 密码",
+                            text: $password
+                        )
+                    }
+                }
+
+                HStack {
+                    Text("密码仅存本机 Keychain，连接时内存传递，不落盘。")
+                        .font(JF.Typography.caption)
+                        .foregroundStyle(JF.Palette.tertiary)
+                    Spacer()
+                    SelectorChip(
+                        title: "保存账号密码",
+                        isSelected: true,
+                        disabled: !store.isConnectedToDaemon
+                    ) {
+                        saveCredentialsAndProfile()
+                    }
+                }
+            }
+        }
+
+        // Remote override & timeout plate
+        JewelPlate {
+            VStack(alignment: .leading, spacing: 14) {
+                JewelSectionHeader(
+                    family: .navy,
+                    title: "服务端入口覆盖与超时"
+                )
+
+                Toggle(isOn: $overrideEnabled) {
+                    Text("覆盖 .ovpn 中的 remote 公网地址与端口")
+                        .font(JF.Typography.body)
+                        .foregroundStyle(JF.Palette.ink)
+                }
+                .toggleStyle(.switch)
+
+                if overrideEnabled {
+                    HStack(spacing: 10) {
+                        JewelTextField(placeholder: "IP 或域名 (例如 203.0.113.10)", text: $overrideHost, monospaced: true)
+                        JewelTextField(placeholder: "端口", text: $overridePort, monospaced: true)
+                            .frame(width: 96)
+                        HStack(spacing: 6) {
+                            SelectorChip(title: "UDP", isSelected: overrideProto == "udp") {
+                                overrideProto = "udp"
+                            }
+                            SelectorChip(title: "TCP", isSelected: overrideProto == "tcp") {
+                                overrideProto = "tcp"
+                            }
+                        }
+                    }
+                }
+
+                HStack(spacing: 14) {
+                    HStack(spacing: 8) {
+                        Text("连接超时(秒)")
+                            .font(JF.Typography.caption)
+                            .foregroundStyle(JF.Palette.secondary)
+                        JewelTextField(placeholder: "30", text: $connectTimeout, monospaced: true)
+                            .frame(width: 72)
+                    }
+                    HStack(spacing: 8) {
+                        Text("断开超时(秒)")
+                            .font(JF.Typography.caption)
+                            .foregroundStyle(JF.Palette.secondary)
+                        JewelTextField(placeholder: "15", text: $disconnectTimeout, monospaced: true)
+                            .frame(width: 72)
+                    }
+                    Spacer()
+                    SelectorChip(
+                        title: "保存连接设置",
+                        disabled: !store.isConnectedToDaemon
+                    ) {
+                        saveCredentialsAndProfile()
+                    }
                 }
             }
         }

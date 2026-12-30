@@ -218,6 +218,14 @@ where
                         .await?;
                 }
             },
+            #[cfg(target_os = "macos")]
+            RpcMethod::ConnectFrp { insecure } => {
+                let response = match sm.connect_frp(insecure).await {
+                    Ok(snap) => RpcResponse::success(id, &snap),
+                    Err(e) => RpcResponse::failure(id, e.to_string()),
+                };
+                write_json_line(&mut write_half, &response).await?;
+            }
             RpcMethod::Disconnect => match sm.disconnect().await {
                 Ok(snap) => {
                     write_json_line(&mut write_half, &RpcResponse::success(id, &snap)).await?;

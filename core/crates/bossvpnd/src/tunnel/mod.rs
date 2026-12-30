@@ -1,4 +1,6 @@
 pub mod openvpn_cli;
+#[cfg(target_os = "macos")]
+pub mod frp;
 
 use anyhow::Result;
 use async_trait::async_trait;

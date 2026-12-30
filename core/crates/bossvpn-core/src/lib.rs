@@ -29,6 +29,8 @@ pub const DEFAULT_BACKUP_ROOT: &str = "/var/backups/company-network";
 pub const DEFAULT_BACKUP_ROOT: &str = r"C:\ProgramData\BossVPN\backups";
 
 pub const DEFAULT_DAEMON_LIBEXEC_DIR: &str = "/usr/local/libexec/bossvpn";
+#[cfg(target_os = "macos")]
+pub const FRP_DIR: &str = "/Library/Application Support/BossVPN/frp";
 
 #[cfg(not(target_os = "windows"))]
 pub const DEFAULT_DAEMON_BIN: &str = "/usr/local/libexec/bossvpn/bossvpnd";

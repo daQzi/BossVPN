@@ -53,6 +53,9 @@ pub struct LogEntry {
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeSnapshot {
     pub status: DaemonStatus,
+    /// Absent on daemons without the macOS FRP adapter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frp_active: Option<bool>,
     pub active_route: RouteMode,
     pub active_profile_id: Option<String>,
     pub tunnel_ip: Option<String>,
@@ -125,6 +128,11 @@ pub enum RpcMethod {
         profile_id: Option<String>,
         username: Option<String>,
         password: Option<SecretString>,
+    },
+    #[cfg(target_os = "macos")]
+    ConnectFrp {
+        #[serde(default)]
+        insecure: bool,
     },
     Disconnect,
     GetConfig,

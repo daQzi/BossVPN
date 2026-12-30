@@ -20,6 +20,14 @@ final class AppStore {
     var isBusy: Bool = false
     var isInstallingDaemon: Bool = false
     var didAutoCheckOnboarding: Bool = false
+    var vpnMode: VPNMode = VPNMode(rawValue: UserDefaults.standard.string(forKey: "vpnMode") ?? "") ?? .openVPN {
+        didSet { UserDefaults.standard.set(vpnMode.rawValue, forKey: "vpnMode") }
+    }
+    var frpInstalled = FrpClient.isInstalled
+    var hasFrpSession = FrpClient.hasSession
+    var selectedTab: MainTab = .overview
+    var frpInsecure = false
+    var canChangeMode: Bool { snapshot.runningMode == nil && !isBusy && !isInstallingDaemon }
 
     @ObservationIgnored nonisolated(unsafe) private var eventTask: Task<Void, Never>?
     @ObservationIgnored private var isUserDisconnecting = false
@@ -68,7 +76,12 @@ final class AppStore {
         daemonOnline: Bool? = nil,
         userInitiatedDisconnect: Bool = false
     ) {
+        if snapshot.frpActive != snap.frpActive || snapshot.activeRoute != snap.activeRoute {
+            doctorReport = nil
+            flclashRules = ""
+        }
         snapshot = snap
+        if let mode = snap.runningMode, vpnMode != mode { vpnMode = mode }
         if let daemonOnline {
             isConnectedToDaemon = daemonOnline
         }
@@ -80,6 +93,8 @@ final class AppStore {
     }
 
     func refreshAll() async {
+        frpInstalled = FrpClient.isInstalled
+        hasFrpSession = FrpClient.hasSession
         await loadConfig()
         await loadLogs()
         await runDoctor()
@@ -107,11 +122,46 @@ final class AppStore {
         return KeychainHelper.readPassword(service: profile.keychainService, account: account) != nil
     }
 
-    @discardableResult
-    func connect() async -> Bool {
-        guard !isBusy else { return false }
+    func loginAndConnectFrp(username: String, password: String) async throws {
+        guard canChangeMode, isConnectedToDaemon, vpnMode == .frp else { return }
         isBusy = true
         defer { isBusy = false }
+        try await FrpClient.login(username: username, password: password, insecure: frpInsecure)
+        hasFrpSession = true
+        UserDefaults.standard.set(username.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "frpUsername")
+        guard vpnMode == .frp, snapshot.runningMode == nil, isConnectedToDaemon else { return }
+        applySnapshot(try await client.connectFrp(insecure: frpInsecure), daemonOnline: true)
+    }
+
+    @discardableResult
+    func connect() async -> Bool {
+        guard canChangeMode, isConnectedToDaemon else { return false }
+        isBusy = true
+        defer { isBusy = false }
+
+        if vpnMode == .frp {
+            selectedTab = .overview
+            guard snapshot.frpActive != nil else {
+                showToast("请在「诊断」中更新守护服务以支持 FRP", isError: true)
+                return false
+            }
+            guard FrpClient.isInstalled else {
+                showToast("请先在概览安装 FRP 客户端", isError: true)
+                return false
+            }
+            hasFrpSession = FrpClient.hasSession
+            guard hasFrpSession else {
+                showToast("请在概览登录 FRP 账号", isError: true)
+                return false
+            }
+            do {
+                applySnapshot(try await client.connectFrp(insecure: frpInsecure), daemonOnline: true)
+                return true
+            } catch {
+                showToast(error.localizedDescription, isError: true)
+                return false
+            }
+        }
 
         guard let profile = config.activeProfile(), !profile.ovpnPath.isEmpty else {
             showToast("请先导入或粘贴 .ovpn 配置文件", isError: true)
@@ -217,16 +267,23 @@ final class AppStore {
     }
 
     func runDoctor() async {
+        let currentMode = snapshot.runningMode
         do {
-            self.doctorReport = try await client.doctor()
-            self.flclashRules = try await client.getFlClashRules()
+            let report = try await client.doctor()
+            let rules = try await client.getFlClashRules()
+            guard currentMode == snapshot.runningMode else { return }
+            self.doctorReport = report
+            self.flclashRules = rules
         } catch {
             self.doctorReport = nil
         }
     }
 
     func installDaemonWithAdminPrompt() async {
-        guard !isInstallingDaemon else { return }
+        guard canChangeMode else {
+            showToast("请先断开 VPN 再更新服务", isError: true)
+            return
+        }
         guard let resURL = Bundle.main.resourceURL else {
             showToast("找不到应用内置资源目录", isError: true)
             return
@@ -243,34 +300,7 @@ final class AppStore {
         defer { isInstallingDaemon = false }
 
         let user = NSUserName()
-        func shQuote(_ s: String) -> String {
-            "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
-        }
-        let shellCmd = "\(shQuote(cliPath)) install-daemon --user \(shQuote(user)) --binary \(shQuote(daemonPath))"
-        let appleScript = """
-        on run argv
-            do shell script (item 1 of argv) with administrator privileges
-        end run
-        """
-
-        let result: (Int32, String) = await Task.detached(priority: .userInitiated) {
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            proc.arguments = ["-e", appleScript, shellCmd]
-            let errPipe = Pipe()
-            proc.standardError = errPipe
-            proc.standardOutput = Pipe()
-            do {
-                try proc.run()
-                proc.waitUntilExit()
-                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                let errStr = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                return (proc.terminationStatus, errStr)
-            } catch {
-                return (1, error.localizedDescription)
-            }
-        }.value
-
+        let result = await runAdminCommand([cliPath, "install-daemon", "--user", user, "--binary", daemonPath])
         if result.0 == 0 {
             showToast("系统服务已安装，正在连接守护进程…", isError: false)
             for _ in 0..<8 {
@@ -287,6 +317,69 @@ final class AppStore {
             let detail = result.1.isEmpty ? "exit \(result.0)" : result.1
             showToast("安装失败：\(detail)", isError: true)
         }
+    }
+
+    func installFrp(from directory: URL) async {
+        guard canChangeMode, let resources = Bundle.main.resourceURL else { return }
+        isBusy = true
+        defer { isBusy = false }
+        let cli = resources.appendingPathComponent("bin/bossvpn")
+        // The administrator process doesn't inherit this app's access to the chosen folder.
+        let fm = FileManager.default
+        let stage = fm.temporaryDirectory.appendingPathComponent("BossVPN-FRP-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: stage) }
+        do {
+            try fm.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            for tool in FrpClient.tools {
+                let source = directory.appendingPathComponent(tool)
+                guard try source.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                try fm.copyItem(at: source, to: stage.appendingPathComponent(tool))
+            }
+        } catch {
+            showToast("无法准备 FRP 组件：\(error.localizedDescription)", isError: true)
+            return
+        }
+        let result = await runAdminCommand([cli.path, "install-frp", stage.path])
+        frpInstalled = FrpClient.isInstalled
+        if result.0 == 0 && frpInstalled {
+            showToast("FRP 已安装，请登录个人账号", isError: false)
+        } else {
+            showToast(result.1.contains("-128") ? "已取消安装" : "FRP 安装失败：\(result.1)", isError: true)
+        }
+    }
+
+    private func runAdminCommand(_ arguments: [String]) async -> (Int32, String) {
+        func shQuote(_ s: String) -> String {
+            "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        }
+        let shellCmd = arguments.map(shQuote).joined(separator: " ")
+        let appleScript = """
+        on run argv
+            do shell script (item 1 of argv) with administrator privileges
+        end run
+        """
+
+        let result: (Int32, String) = await Task.detached(priority: .userInitiated) {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            proc.arguments = ["-e", appleScript, shellCmd]
+            let errPipe = Pipe()
+            proc.standardError = errPipe
+            proc.standardOutput = FileHandle.nullDevice
+            do {
+                try proc.run()
+                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                proc.waitUntilExit()
+                let errStr = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return (proc.terminationStatus, errStr)
+            } catch {
+                return (1, error.localizedDescription)
+            }
+        }.value
+
+        return result
     }
 
     func copyToClipboard(_ text: String, label: String) {

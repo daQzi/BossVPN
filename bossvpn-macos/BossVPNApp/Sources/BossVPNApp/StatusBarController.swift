@@ -67,6 +67,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             _ = store.menuBarIconName
             _ = store.isConnectedToDaemon
             _ = store.snapshot.activeRoute
+            _ = store.snapshot.frpActive
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -86,7 +87,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         image?.isTemplate = true
         button.image = image
         button.title = store.isConnectedToDaemon
-            ? (store.snapshot.activeRoute == .vpn ? " VPN" : " 本地")
+            ? (store.snapshot.activeRoute == .vpn ? (store.snapshot.frpActive == true ? " FRP" : " VPN") : " 本地")
             : " 离线"
     }
 

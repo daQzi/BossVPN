@@ -148,6 +148,10 @@ public actor DaemonClient {
         )
     }
 
+    public func connectFrp(insecure: Bool) throws -> RuntimeSnapshot {
+        try call(method: "connectFrp", params: ["insecure": insecure], responseType: RuntimeSnapshot.self)
+    }
+
     public func disconnect() throws -> RuntimeSnapshot {
         try call(method: "disconnect", params: Optional<EmptyParams>.none, responseType: RuntimeSnapshot.self)
     }

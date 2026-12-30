@@ -27,6 +27,9 @@ struct Cli {
 enum Commands {
     /// 查看当前连接状态
     Status,
+    /// 安装已由管理员确认来源的 FRP 客户端（需要管理员权限）
+    #[cfg(target_os = "macos")]
+    InstallFrp { directory: PathBuf },
     /// 连接公司 VPN
     On {
         #[arg(long)]
@@ -317,10 +320,15 @@ async fn main() -> Result<()> {
         Commands::UninstallDaemon => {
             installer::uninstall_daemon()?;
         }
+        #[cfg(target_os = "macos")]
+        Commands::InstallFrp { directory } => installer::install_frp(&directory)?,
         Commands::Status => {
             let val = call_rpc(&cli.socket, RpcMethod::GetState).await?;
             let snap: RuntimeSnapshot = serde_json::from_value(val)?;
             println!("status={:?}", snap.status);
+            if snap.frp_active == Some(true) {
+                println!("tunnel=frp");
+            }
             println!("route={:?}", snap.active_route);
             println!("tunnel_ip={}", snap.tunnel_ip.as_deref().unwrap_or("-"));
             println!("utun={}", snap.utun_interface.as_deref().unwrap_or("-"));

@@ -4,6 +4,20 @@
 
 > 仓库根目录中的旧版脚本（`bin/`、`caddy/`、`launchagents/`、`swiftbar/`、`install.sh`）完全保留未修改，随时可回滚。
 
+## 连接模式
+
+在「概览」选择 **OpenVPN** 或 **FRP VPN**。一次只能运行一条隧道。切换前先断开，等当前客户端退出并还原路由。升级旧版请先在「诊断」中安装 / 重装服务。
+
+- OpenVPN 继续使用原有 `.ovpn`、Keychain 和自定义网段。
+- FRP VPN 使用独立的系统隧道。向管理员确认 macOS 客户端来源后，选择包含 `frp-connect`、`frpc` 和 `frp-vpn` 的文件夹，点击安装组件。应用不分发这些程序。
+- 在概览右上角选择「FRP VPN」，填写 FRP 个人账号与密码，点击「登录并连接」。密码通过标准输入传给本机登录组件。会话有效时可以直接连接，过期后重新登录。默认验证服务器证书，请优先向管理员获取可信证书。
+- FRP 负责安装和还原自己的路由与 DNS。原有的服务与主机别名使用团队规则中的 VPN 目标，固定 Hosts 仍优先于 DNS。OpenVPN 的自定义网段不会添加到 FRP。
+- 连接后可在「诊断 → 快捷导航」点击「检测地址」。检测只发送不带登录凭据的 HTTP HEAD 请求，不跟随跳转。实际 Git、SSH、Maven 权限需分别验证。
+
+FRP 组件安装在 `/Library/Application Support/BossVPN/frp`。守护服务只从此目录启动客户端，不接受团队规则指定可执行路径。macOS 客户端自行管理 `~/Library/Application Support/frp-connect/session.json`。BossVPN 仅检查文件是否存在、非空且可用。卸载守护服务会移除组件。
+
+当前 Mac 包的快捷启动命令使用固定网卡名 `frpvpn`，在 macOS 上可能导致系统隧道退出。BossVPN 先运行 `frp-connect connect --local-port`，等客户端报告本机临时 SOCKS5 端口后，再用 `frp-vpn -tun utunN -socks 127.0.0.1:端口` 创建系统隧道。后台自动选择空闲网卡，按需创建系统域名解析目录 `/private/etc/resolver`。两组件在同一进程组中，网卡就绪后才切换线路。断开时等待两者退出和路由清理完成。
+
 ## 目录结构
 
 - `crates/bossvpn-core`：统一配置模型（`schemaVersion: 2`）、`${endpoint}` 变量展开、防回环校验、`.ovpn` 安全清洗与 OpenVPN 2.7 `data-ciphers` 兼容、CIDR 覆盖度检测、FlClash 直连规则生成。

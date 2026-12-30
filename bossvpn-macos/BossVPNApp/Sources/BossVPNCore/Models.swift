@@ -540,6 +540,11 @@ public enum RouteMode: String, Codable, Sendable {
     case vpn
 }
 
+public enum VPNMode: String, CaseIterable, Sendable {
+    case openVPN = "OpenVPN"
+    case frp = "FRP VPN"
+}
+
 public enum DaemonStatus: String, Codable, Sendable {
     case localReady = "LOCAL_READY"
     case connecting = "CONNECTING"
@@ -558,6 +563,17 @@ public struct UncoveredTarget: Codable, Sendable, Equatable, Identifiable {
 }
 
 public struct RuntimeSnapshot: Codable, Sendable, Equatable {
+    // A missing field identifies an older daemon which only supports OpenVPN.
+    public var frpActive: Bool?
+    public var runningMode: VPNMode? {
+        switch status {
+        case .connecting, .vpnReady, .reconnecting, .disconnecting:
+            return frpActive == true ? .frp : .openVPN
+        case .degraded, .localReady:
+            return nil
+        }
+    }
+
     public var status: DaemonStatus
     public var activeRoute: RouteMode
     public var activeProfileId: String?

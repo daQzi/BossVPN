@@ -31,7 +31,7 @@ struct DoctorView: View {
                         Text("系统诊断")
                             .font(JF.Typography.pageTitle)
                             .foregroundStyle(JF.Palette.ink)
-                        Text(store.doctorReport.map { "上次检测 · \($0.generatedAt)" } ?? "检测端口、Hosts、根证书、OpenVPN 与路由冲突")
+                        Text("后台服务 v\(store.snapshot.daemonVersion) · " + (store.doctorReport.map { "上次检测 \($0.generatedAt)" } ?? "检测路由与域名"))
                             .font(JF.Typography.body)
                             .foregroundStyle(JF.Palette.secondary)
                     }
@@ -39,7 +39,7 @@ struct DoctorView: View {
                     SelectorChip(
                         title: store.isInstallingDaemon ? "安装中…" : "安装 / 重装服务",
                         systemImage: "wrench.and.screwdriver",
-                        disabled: store.isInstallingDaemon
+                        disabled: !store.canChangeMode
                     ) {
                         Task { await store.installDaemonWithAdminPrompt() }
                     }
@@ -93,6 +93,11 @@ struct DoctorView: View {
                             }
                         }
                     }
+                }
+
+                if store.snapshot.status == .vpnReady {
+                    NavigationChecks(config: store.config, mode: store.vpnMode)
+                        .id(store.snapshot.connectedSinceEpoch)
                 }
 
                 // Maven settings.xml & Git configuration plate
@@ -158,6 +163,9 @@ struct DoctorView: View {
             .padding(.bottom, 104)
         }
         .background(JF.Palette.stage)
+        .task(id: store.snapshot.activeRoute) {
+            if store.isConnectedToDaemon && store.doctorReport == nil { await store.runDoctor() }
+        }
     }
 
     private func openMavenSettings() {

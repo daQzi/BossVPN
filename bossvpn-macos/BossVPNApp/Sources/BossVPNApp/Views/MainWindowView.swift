@@ -32,7 +32,6 @@ enum MainTab: String, CaseIterable, Identifiable {
 
 struct MainWindowView: View {
     @Bindable var store: AppStore
-    @State private var selectedTab: MainTab = .overview
     @State private var initialServicesSubTab: ServicesSubTab = .endpoints
 
     var body: some View {
@@ -41,16 +40,16 @@ struct MainWindowView: View {
                 .ignoresSafeArea()
 
             Group {
-                switch selectedTab {
+                switch store.selectedTab {
                 case .overview:
                     OverviewView(
                         store: store,
                         onOpenTab: { tab in
-                            selectedTab = tab
+                            store.selectedTab = tab
                         },
                         onOpenServicesSubTab: { sub in
                             initialServicesSubTab = sub
-                            selectedTab = .services
+                            store.selectedTab = .services
                         }
                     )
                 case .vpnRoutes:
@@ -84,11 +83,11 @@ struct MainWindowView: View {
                     }
 
                     FloatingTabBar(
-                        selection: $selectedTab,
+                        selection: $store.selectedTab,
                         label: { $0.label },
                         icon: { tab, active in tab.icon(active: active) },
                         badgeCount: { tab in
-                            tab == .vpnRoutes ? store.snapshot.uncoveredTargets.count : 0
+                            tab == .vpnRoutes && store.vpnMode == .openVPN ? store.snapshot.uncoveredTargets.count : 0
                         }
                     )
                 }

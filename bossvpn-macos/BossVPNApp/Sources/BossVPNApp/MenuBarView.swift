@@ -15,10 +15,12 @@ struct MenuBarView: View {
                     .font(JF.Typography.sectionHead)
                     .foregroundStyle(JF.Palette.ink)
                 Spacer()
-                Text(store.isConnectedToDaemon ? (store.snapshot.activeRoute == .vpn ? "VPN 线路" : "本地线路") : "离线")
+                Text(store.isConnectedToDaemon ? (store.snapshot.activeRoute == .vpn ? "公司内网" : "本地线路") : "离线")
                     .font(JF.Typography.caption)
                     .foregroundStyle(JF.Palette.secondary)
             }
+
+            VPNModeView(store: store)
 
             // Compact status card (Amber only when offline or local proxy is down, Teal otherwise)
             let isAlert = !store.isConnectedToDaemon || (store.snapshot.status == .degraded && !store.snapshot.proxyHttpListening)
@@ -34,7 +36,11 @@ struct MenuBarView: View {
                         .font(JF.Typography.rowTitle)
                         .foregroundStyle(JF.Palette.ink)
 
-                    if store.snapshot.status == .vpnReady {
+                    if store.snapshot.frpActive == true {
+                        Text(store.snapshot.status == .vpnReady ? "FRP 系统分流已启用" : "FRP 正在切换线路")
+                            .font(JF.Typography.caption)
+                            .foregroundStyle(JF.Palette.onJewelCaption)
+                    } else if store.snapshot.status == .vpnReady {
                         HStack(spacing: 12) {
                             Text(store.snapshot.tunnelIp ?? "-")
                                 .font(JF.Typography.mono)
@@ -77,7 +83,7 @@ struct MenuBarView: View {
                 }
             }
 
-            if !store.snapshot.uncoveredTargets.isEmpty {
+            if store.vpnMode == .openVPN && !store.snapshot.uncoveredTargets.isEmpty {
                 Button {
                     onOpenMainWindow()
                 } label: {
@@ -113,9 +119,15 @@ struct MenuBarView: View {
                     onDismiss()
                     Task { await store.installDaemonWithAdminPrompt() }
                 }
-            } else if store.snapshot.status == .vpnReady || store.snapshot.status == .reconnecting {
+            } else if store.vpnMode == .frp && store.snapshot.runningMode == nil &&
+                        (!store.hasFrpSession || store.snapshot.lastError != nil || !store.frpInstalled) {
+                PrimaryPillButton(title: "打开 FRP 登录", systemImage: "person.circle", height: 44) {
+                    store.selectedTab = .overview
+                    onOpenMainWindow()
+                }
+            } else if store.snapshot.runningMode != nil {
                 WellPillButton(
-                    title: "断开公司 VPN",
+                    title: store.snapshot.status == .connecting ? "取消连接" : "断开 \(store.vpnMode.rawValue)",
                     isDestructive: true,
                     disabled: store.isBusy,
                     height: 44
@@ -125,7 +137,7 @@ struct MenuBarView: View {
                 }
             } else {
                 PrimaryPillButton(
-                    title: store.snapshot.status == .connecting ? "连接中…" : "连接公司 VPN",
+                    title: "连接 \(store.vpnMode.rawValue)",
                     systemImage: "lock.shield",
                     isLoading: store.snapshot.status == .connecting || store.isBusy,
                     height: 44

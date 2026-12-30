@@ -8,6 +8,21 @@ struct VpnRoutesView: View {
     @State private var newNote: String = ""
 
     var body: some View {
+        if store.vpnMode == .frp {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("FRP 分流网段")
+                    .font(JF.Typography.pageTitle)
+                    .foregroundStyle(JF.Palette.ink)
+                JewelEmptyState(title: "由 FRP 管理路由与 DNS", subtitle: "可访问范围由 FRP 服务提供。切回 OpenVPN 后可继续编辑原网段。")
+                Spacer()
+            }
+            .padding(JF.Space.margin)
+        } else {
+            openVPNRoutes
+        }
+    }
+
+    private var openVPNRoutes: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: JF.Space.sectionGap) {
                 VStack(alignment: .leading, spacing: 4) {
